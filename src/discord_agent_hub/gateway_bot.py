@@ -161,15 +161,18 @@ def resolve_backend_runner(
             return backend, None, None, False, timeout_secs, "未検出"
         cmd = [
             bin_path,
+            "--ask-for-approval",
+            "never",
             "exec",
             "--json",
             "--skip-git-repo-check",
-            "--full-auto",
-            prompt,
+            "--sandbox",
+            "workspace-write",
+            "-",
         ]
         if sys.platform == "win32" and bin_path.lower().endswith((".bat", ".cmd")):
             cmd = ["cmd.exe", "/d", "/c", *cmd]
-        return backend, cmd, None, True, timeout_secs, bin_path
+        return backend, cmd, prompt.encode("utf-8"), True, timeout_secs, bin_path
 
     if backend == "gemini":
         bin_path = shutil.which("gemini")
