@@ -23,6 +23,17 @@ import discord
 
 from .client import missing_token_message
 from .config import DATA_DIR, PROJECT_ROOT, HubSettings, load_settings
+from .streaming import (
+    DiscordTurnIndicator,
+    extract_uuid,
+    find_conversation_id_for_message,
+    get_antigravity_run_state,
+    iter_stream_lines_safe,
+    parse_claude_jsonl,
+    parse_codex_jsonl,
+    parse_generic_line,
+    read_antigravity_latest_step,
+)
 
 logging.basicConfig(
     stream=sys.stderr,
@@ -65,6 +76,37 @@ def resolve_agentapi() -> str | None:
     return None
 
 
+def resolve_codex_bin() -> str | None:
+    """Locate Codex CLI binary including macOS ChatGPT desktop bundle."""
+    found = shutil.which("codex")
+    if found:
+        return found
+    candidates = [
+        Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"),
+        Path.home() / ".local" / "bin" / ("codex.exe" if sys.platform == "win32" else "codex"),
+        Path.home() / ".npm-global" / "bin" / ("codex.cmd" if sys.platform == "win32" else "codex"),
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def resolve_claude_bin() -> str | None:
+    """Locate Claude Code CLI binary."""
+    found = shutil.which("claude")
+    if found:
+        return found
+    candidates = [
+        Path.home() / ".local" / "bin" / ("claude.exe" if sys.platform == "win32" else "claude"),
+        Path.home() / ".npm-global" / "bin" / ("claude.cmd" if sys.platform == "win32" else "claude"),
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
 def is_agentapi_ready() -> tuple[str | None, bool]:
     """Return (agentapi_path, can_dispatch_conversations)."""
     path = resolve_agentapi()
@@ -83,59 +125,77 @@ def resolve_backend_runner(
     Returns (backend, cmd, stdin_bytes, ready, timeout_seconds, binary_display).
     """
     backend = settings.agent_backend
+    timeout_secs = float(settings.agent_timeout_seconds)
 
     if backend == "antigravity":
         bin_path, ready = is_agentapi_ready()
         if not bin_path:
-            return backend, None, None, False, 30.0, "未検出"
+            return backend, None, None, False, timeout_secs, "未検出"
         cmd = [bin_path, "new-conversation", f"--title={title}", "--", prompt]
         if sys.platform == "win32" and bin_path.lower().endswith((".bat", ".cmd")):
             cmd = ["cmd.exe", "/d", "/c", *cmd]
-        return backend, cmd, None, ready, 30.0, bin_path
+        return backend, cmd, None, ready, timeout_secs, bin_path
 
     if backend == "claude":
-        bin_path = shutil.which("claude")
+        bin_path = resolve_claude_bin()
         if not bin_path:
-            return backend, None, None, False, 180.0, "未検出"
-        cmd = [bin_path, "-p", prompt, "--allowedTools", "Bash,mcp__*"]
+            return backend, None, None, False, timeout_secs, "未検出"
+        cmd = [
+            bin_path,
+            "-p",
+            prompt,
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--allowedTools",
+            "Bash,mcp__*",
+        ]
         if sys.platform == "win32" and bin_path.lower().endswith((".bat", ".cmd")):
             cmd = ["cmd.exe", "/d", "/c", *cmd]
-        return backend, cmd, None, True, 180.0, bin_path
+        return backend, cmd, None, True, timeout_secs, bin_path
 
     if backend == "codex":
-        bin_path = shutil.which("codex")
+        bin_path = resolve_codex_bin()
         if not bin_path:
-            return backend, None, None, False, 180.0, "未検出"
-        cmd = [bin_path, "exec", "--skip-git-repo-check", "--full-auto", prompt]
+            return backend, None, None, False, timeout_secs, "未検出"
+        cmd = [
+            bin_path,
+            "exec",
+            "--json",
+            "--skip-git-repo-check",
+            "--full-auto",
+            prompt,
+        ]
         if sys.platform == "win32" and bin_path.lower().endswith((".bat", ".cmd")):
             cmd = ["cmd.exe", "/d", "/c", *cmd]
-        return backend, cmd, None, True, 180.0, bin_path
+        return backend, cmd, None, True, timeout_secs, bin_path
 
     if backend == "gemini":
         bin_path = shutil.which("gemini")
         if not bin_path:
-            return backend, None, None, False, 180.0, "未検出"
+            return backend, None, None, False, timeout_secs, "未検出"
         cmd = [bin_path, "-p", prompt, "--yolo"]
         if sys.platform == "win32" and bin_path.lower().endswith((".bat", ".cmd")):
             cmd = ["cmd.exe", "/d", "/c", *cmd]
-        return backend, cmd, None, True, 180.0, bin_path
+        return backend, cmd, None, True, timeout_secs, bin_path
 
     if backend == "custom":
         raw_cmd = settings.custom_agent_command.strip()
         if not raw_cmd:
-            return backend, None, None, False, 180.0, "未設定"
+            return backend, None, None, False, timeout_secs, "未設定"
         parts = shlex.split(raw_cmd, posix=(sys.platform != "win32"))
         if not parts:
-            return backend, None, None, False, 180.0, "未設定"
+            return backend, None, None, False, timeout_secs, "未設定"
         resolved = shutil.which(parts[0]) or (parts[0] if Path(parts[0]).is_file() else None)
         if not resolved:
-            return backend, None, None, False, 180.0, f"{parts[0]} (未検出)"
+            return backend, None, None, False, timeout_secs, f"{parts[0]} (未検出)"
         parts[0] = resolved
         if sys.platform == "win32" and resolved.lower().endswith((".bat", ".cmd")):
             parts = ["cmd.exe", "/d", "/c", *parts]
-        return backend, parts, prompt.encode("utf-8"), True, 180.0, resolved
+        return backend, parts, prompt.encode("utf-8"), True, timeout_secs, resolved
 
-    return backend, None, None, False, 30.0, "無効 (none)"
+    return backend, None, None, False, timeout_secs, "無効 (none)"
 
 
 def check_machine_target(content: str, settings: HubSettings) -> bool:
@@ -240,6 +300,8 @@ def _append_inbox_event(event: dict[str, Any]) -> None:
 def _format_transcript(messages: list[discord.Message]) -> str:
     lines: list[str] = []
     for msg in messages:
+        if msg.content.lstrip().startswith("⏳"):
+            continue
         role = "[BOT]" if msg.author.bot else "[USER]"
         name = msg.author.display_name
         content = msg.content.strip() or "(本文なし/添付・埋め込みのみ)"
@@ -308,6 +370,8 @@ class AntigravityDiscordBot(discord.Client):
         self.shutdown_reason: str = ""
         self._control_task: asyncio.Task[None] | None = None
         self._stop_requested = asyncio.Event()
+        self._temp_status_msg_ids: set[int] = set()
+        self._channel_reply_waiters: dict[int, set[asyncio.Event]] = {}
 
     def request_stop(self, reason: str) -> None:
         if not self.shutdown_reason:
@@ -386,8 +450,17 @@ class AntigravityDiscordBot(discord.Client):
         if self.user is None:
             return
 
-        # Never trigger on our own messages
+        # Ignore temporary progress preview cards so they never affect loop counters
+        if (
+            message.id in self._temp_status_msg_ids
+            or message.content.lstrip().startswith("⏳")
+        ):
+            return
+
+        # Notify any active turn indicator in this channel that our final reply landed
         if message.author.id == self.user.id:
+            for ev in list(self._channel_reply_waiters.get(message.channel.id, ())):
+                ev.set()
             return
 
         # Track human vs bot consecutive depth
@@ -526,41 +599,171 @@ class AntigravityDiscordBot(discord.Client):
                 pass
             return
 
+        indicator = DiscordTurnIndicator(
+            trigger_message=message,
+            agent_name=self.settings.agent_name,
+            machine_label=self.settings.machine_label,
+            show_thinking_stream=self.settings.show_thinking_stream,
+            temp_msg_ids=self._temp_status_msg_ids,
+        )
+        reply_event = asyncio.Event()
+        waiters = self._channel_reply_waiters.setdefault(message.channel.id, set())
+        waiters.add(reply_event)
+
+        async def _watch_reply_and_cleanup() -> None:
+            await reply_event.wait()
+            await indicator.finish()
+
+        reply_watcher = asyncio.create_task(_watch_reply_and_cleanup())
+
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else None,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(input=stdin_bytes),
-                timeout=timeout_secs,
-            )
-            if proc.returncode != 0:
-                logger.error(
-                    "Backend '%s' exited with code %s: %s",
-                    backend,
-                    proc.returncode,
-                    stderr.decode("utf-8", errors="replace").strip(),
+            await indicator.start()
+
+            if backend == "antigravity":
+                enqueue_ts = time.time()
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
                 )
-                try:
-                    await message.add_reaction("📝")
-                except discord.HTTPException:
-                    pass
+                stdout, stderr = await asyncio.wait_for(
+                    proc.communicate(), timeout=30.0
+                )
+                if proc.returncode != 0:
+                    logger.error(
+                        "agentapi exited with code %s: %s",
+                        proc.returncode,
+                        stderr.decode("utf-8", errors="replace").strip(),
+                    )
+                    try:
+                        await message.add_reaction("📝")
+                    except discord.HTTPException:
+                        pass
+                    return
+
+                out_text = stdout.decode("utf-8", errors="replace").strip()
+                logger.info("Dispatched message %s via antigravity (%s)", message.id, out_text)
+                conv_id = extract_uuid(out_text)
+                deadline = time.monotonic() + timeout_secs
+                saw_running = False
+                last_state_check = 0.0
+
+                while time.monotonic() < deadline and not reply_event.is_set():
+                    if conv_id is None:
+                        conv_id = find_conversation_id_for_message(
+                            str(message.id), enqueue_ts
+                        )
+                    if conv_id:
+                        step = read_antigravity_latest_step(conv_id)
+                        if step:
+                            indicator.update(step[0], step[1])
+
+                        now_mono = time.monotonic()
+                        if (now_mono - last_state_check) >= 2.5:
+                            last_state_check = now_mono
+                            run_state = await get_antigravity_run_state(conv_id)
+                            if run_state == "RUN_STATE_RUNNING":
+                                saw_running = True
+                            elif run_state == "RUN_STATE_IDLE" and (
+                                saw_running or (time.time() - enqueue_ts) > 6.0
+                            ):
+                                try:
+                                    await asyncio.wait_for(reply_event.wait(), timeout=1.5)
+                                except asyncio.TimeoutError:
+                                    pass
+                                break
+                    try:
+                        await asyncio.wait_for(reply_event.wait(), timeout=1.5)
+                        break
+                    except asyncio.TimeoutError:
+                        continue
             else:
-                logger.info(
-                    "Dispatched message %s via %s (%s)",
-                    message.id,
-                    backend,
-                    stdout.decode("utf-8", errors="replace").strip()[:200],
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else None,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    limit=4 * 1024 * 1024,
                 )
+                if stdin_bytes is not None and proc.stdin is not None:
+                    proc.stdin.write(stdin_bytes)
+                    await proc.stdin.drain()
+                    proc.stdin.close()
+
+                stderr_chunks: list[bytes] = []
+
+                async def _drain_stderr() -> None:
+                    if proc.stderr is None:
+                        return
+                    while True:
+                        chunk = await proc.stderr.read(65536)
+                        if not chunk:
+                            break
+                        stderr_chunks.append(chunk)
+
+                async def _consume_stdout() -> list[str]:
+                    captured: list[str] = []
+                    if proc.stdout is None:
+                        return captured
+                    async for line in iter_stream_lines_safe(proc.stdout):
+                        captured.append(line)
+                        parsed: tuple[str, str] | None = None
+                        if backend == "codex":
+                            parsed = parse_codex_jsonl(line)
+                        elif backend == "claude":
+                            parsed = parse_claude_jsonl(line)
+                        else:
+                            parsed = parse_generic_line(line)
+                        if parsed:
+                            indicator.update(parsed[0], parsed[1])
+                    return captured
+
+                stderr_task = asyncio.create_task(_drain_stderr())
+                try:
+                    lines, _ = await asyncio.wait_for(
+                        asyncio.gather(_consume_stdout(), proc.wait()),
+                        timeout=timeout_secs,
+                    )
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+                    raise
+                finally:
+                    await stderr_task
+
+                stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+                if proc.returncode != 0:
+                    logger.error(
+                        "Backend '%s' exited with code %s: %s",
+                        backend,
+                        proc.returncode,
+                        stderr_text,
+                    )
+                    try:
+                        await message.add_reaction("📝")
+                    except discord.HTTPException:
+                        pass
+                else:
+                    summary = lines[-1][:200] if lines else ""
+                    logger.info(
+                        "Dispatched message %s via %s (%s)",
+                        message.id,
+                        backend,
+                        summary,
+                    )
         except Exception as exc:
             logger.exception("Failed to invoke agentapi: %s", exc)
             try:
                 await message.add_reaction("📝")
             except discord.HTTPException:
                 pass
+        finally:
+            waiters.discard(reply_event)
+            if not waiters:
+                self._channel_reply_waiters.pop(message.channel.id, None)
+            if not reply_watcher.done():
+                reply_watcher.cancel()
+            await indicator.finish()
 
 
 async def _run_session(settings: HubSettings, *, is_sidecar: bool, started_at: float) -> str:
