@@ -20,8 +20,15 @@ from pathlib import Path
 from typing import Any
 
 import discord
+import httpx
 
-from .client import missing_token_message
+from .client import (
+    DEFAULT_MAX_ATTACHMENT_BYTES,
+    USER_AGENT,
+    is_image_attachment,
+    missing_token_message,
+    safe_attachment_filename,
+)
 from .config import DATA_DIR, PROJECT_ROOT, HubSettings, load_settings
 from .streaming import (
     DiscordTurnIndicator,
@@ -119,6 +126,7 @@ def resolve_backend_runner(
     *,
     title: str = "",
     prompt: str = "",
+    image_paths: list[str] | None = None,
 ) -> tuple[str, list[str] | None, bytes | None, bool, float, str]:
     """Resolve the configured AI CLI backend without using shell=True.
 
@@ -159,6 +167,9 @@ def resolve_backend_runner(
         bin_path = resolve_codex_bin()
         if not bin_path:
             return backend, None, None, False, timeout_secs, "未検出"
+        image_flags: list[str] = []
+        for img_path in image_paths or []:
+            image_flags.extend(["-i", img_path])
         cmd = [
             bin_path,
             "--ask-for-approval",
@@ -168,6 +179,7 @@ def resolve_backend_runner(
             "--skip-git-repo-check",
             "--sandbox",
             "workspace-write",
+            *image_flags,
             "-",
         ]
         if sys.platform == "win32" and bin_path.lower().endswith((".bat", ".cmd")):
@@ -300,8 +312,136 @@ def _append_inbox_event(event: dict[str, Any]) -> None:
         fh.write(json.dumps(event, ensure_ascii=False) + "\n")
 
 
-def _format_transcript(messages: list[discord.Message]) -> str:
+MAX_INLINE_IMAGES = 4
+
+
+def _prune_attachment_cache(max_dirs: int = 100) -> None:
+    att_root = DATA_DIR / "attachments"
+    if not att_root.is_dir():
+        return
+    try:
+        subdirs = [d for d in att_root.iterdir() if d.is_dir()]
+        if len(subdirs) <= max_dirs:
+            return
+        subdirs.sort(key=lambda d: d.stat().st_mtime)
+        for old_dir in subdirs[: len(subdirs) - max_dirs]:
+            shutil.rmtree(old_dir, ignore_errors=True)
+    except OSError:
+        pass
+
+
+async def _download_message_attachments(
+    messages: list[discord.Message],
+    max_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES,
+) -> dict[int, list[dict[str, Any]]]:
+    """Download attachments on context messages to DATA_DIR/attachments/<msg_id>/."""
+    downloaded: dict[int, list[dict[str, Any]]] = {}
+    seen_msg_ids: set[int] = set()
+    att_root = DATA_DIR / "attachments"
+
+    for msg in messages:
+        if msg.id in seen_msg_ids or not msg.attachments:
+            continue
+        seen_msg_ids.add(msg.id)
+        msg_dir = att_root / str(msg.id)
+        items: list[dict[str, Any]] = []
+        used_paths: set[Path] = set()
+
+        for idx, att in enumerate(msg.attachments):
+            is_img = is_image_attachment(att.filename, att.content_type or "")
+            if att.size > max_bytes:
+                logger.info(
+                    "Skipping oversized attachment %s (%d bytes)", att.filename, att.size
+                )
+                continue
+
+            msg_dir.mkdir(parents=True, exist_ok=True)
+            safe_name = safe_attachment_filename(att.filename, idx)
+            dest = msg_dir / safe_name
+            if dest in used_paths:
+                dest = msg_dir / f"{idx}_{safe_name}"
+            used_paths.add(dest)
+
+            if not (dest.is_file() and att.size > 0 and dest.stat().st_size == att.size):
+                try:
+                    await att.save(dest)
+                except Exception:
+                    try:
+                        async with httpx.AsyncClient(
+                            headers={"User-Agent": USER_AGENT},
+                            follow_redirects=True,
+                            timeout=20.0,
+                        ) as http:
+                            resp = await http.get(att.url)
+                            if resp.is_success and len(resp.content) <= max_bytes:
+                                dest.write_bytes(resp.content)
+                            else:
+                                continue
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to download attachment %s on msg %s: %s",
+                            att.filename,
+                            msg.id,
+                            exc,
+                        )
+                        continue
+
+            items.append(
+                {
+                    "filename": att.filename,
+                    "path": str(dest),
+                    "content_type": att.content_type or "",
+                    "size": att.size,
+                    "is_image": is_img,
+                }
+            )
+
+        if items:
+            downloaded[msg.id] = items
+
+    _prune_attachment_cache()
+    return downloaded
+
+
+def select_prompt_images(
+    trigger_msg: discord.Message,
+    ref_msg: discord.Message | None,
+    history_msgs: list[discord.Message],
+    downloaded_map: dict[int, list[dict[str, Any]]],
+    max_images: int = MAX_INLINE_IMAGES,
+) -> list[str]:
+    """Select prioritized local image paths (trigger -> reply target -> newest history)."""
+    ordered_msgs: list[discord.Message] = [trigger_msg]
+    if ref_msg is not None:
+        ordered_msgs.append(ref_msg)
+    ordered_msgs.extend(reversed(history_msgs))
+
+    selected: list[str] = []
+    seen_paths: set[str] = set()
+    seen_msgs: set[int] = set()
+
+    for msg in ordered_msgs:
+        if msg.id in seen_msgs:
+            continue
+        seen_msgs.add(msg.id)
+        for item in downloaded_map.get(msg.id, []):
+            if not item.get("is_image"):
+                continue
+            path = str(item.get("path") or "")
+            if path and path not in seen_paths:
+                seen_paths.add(path)
+                selected.append(path)
+                if len(selected) >= max_images:
+                    return selected
+    return selected
+
+
+def _format_transcript(
+    messages: list[discord.Message],
+    downloaded_map: dict[int, list[dict[str, Any]]] | None = None,
+) -> str:
     lines: list[str] = []
+    dl_map = downloaded_map or {}
     for msg in messages:
         if msg.content.lstrip().startswith("⏳"):
             continue
@@ -309,6 +449,11 @@ def _format_transcript(messages: list[discord.Message]) -> str:
         name = msg.author.display_name
         content = msg.content.strip() or "(本文なし/添付・埋め込みのみ)"
         lines.append(f"- {role} {name} (msg_id={msg.id}): {content}")
+        for att in dl_map.get(msg.id, []):
+            kind = "画像" if att.get("is_image") else "ファイル"
+            lines.append(
+                f"  [添付({kind}): {att['filename']} -> ローカル保存済み: {att['path']}]"
+            )
     return "\n".join(lines)
 
 
@@ -318,11 +463,35 @@ def _build_agent_prompt(
     message: discord.Message,
     transcript: str,
     chain_depth: int,
+    downloaded_map: dict[int, list[dict[str, Any]]] | None = None,
+    image_paths: list[str] | None = None,
 ) -> str:
     channel_name = getattr(message.channel, "name", "DM")
     sender_role = "[BOT]" if message.author.bot else "[USER]"
     sender_name = message.author.display_name
     guild_id = str(message.guild.id) if message.guild else "DM"
+
+    attachment_lines: list[str] = []
+    for msg_id, items in (downloaded_map or {}).items():
+        for item in items:
+            kind = "画像" if item.get("is_image") else "ファイル"
+            attachment_lines.append(
+                f"- [{kind}] {item['filename']} (msg_id={msg_id}): `{item['path']}`"
+            )
+    attachment_block = ""
+    if attachment_lines:
+        attached_note = (
+            "（先頭最大4枚の画像はバックエンドCLIにも直接画像入力として渡されています）"
+            if image_paths
+            else ""
+        )
+        attachment_block = (
+            f"\n【ローカル保存済みの添付ファイル・画像】{attached_note}\n"
+            + "\n".join(attachment_lines)
+            + "\n"
+            "※ 添付画像やファイルを確認する際は、Discord CDN の URL を直接 fetch せず（403 エラーになる場合があります）、"
+            "上記のローカルパスをファイル閲覧ツール（`read_file` 等）で直接読み込んでください。\n"
+        )
 
     return (
         f"あなたは Discord サーバー上で稼働する AI エージェント「{settings.agent_name}」です。\n"
@@ -335,14 +504,17 @@ def _build_agent_prompt(
         f"- トリガーメッセージID: {message.id}\n"
         f"- 現在のBot連続応答深度: {chain_depth} / {settings.max_bot_chain_depth}\n\n"
         "【直近の会話ログ（古い順）】\n"
-        f"{transcript}\n\n"
+        f"{transcript}\n"
+        f"{attachment_block}\n"
         "【対応ルール（重要）】\n"
         "1. MacBook と Windows デスクトップでローカル環境や実験コードが異なるため、ローカルのコード・パス・実行環境に触れる場合は実行マシン名を明記してください。\n"
-        "2. 送信者が [BOT] の場合（AI同士の知識交換）：\n"
+        "2. 過去のメッセージの添付ファイルを追加取得したい場合は MCP ツール `discord_download_attachments` または "
+        f"`uv --directory {PROJECT_ROOT} run discord-cli download --channel {message.channel.id} --message-id <msg_id>` を使用してください。\n"
+        "3. 送信者が [BOT] の場合（AI同士の知識交換）：\n"
         "   - 具体的な質問や追加確認が必要な場合のみ相手Botを @メンション してください。\n"
         "   - 合意・まとめが完了した場合は @メンション を付けずに結論を投稿して会話を収束させてください。\n"
         "   - @everyone や @here は絶対に使わないでください。\n"
-        "3. 返信は以下のいずれかの方法で Discord へ必ず投稿してください:\n"
+        "4. 返信は以下のいずれかの方法で Discord へ必ず投稿してください:\n"
         f'   - MCPツール: discord_send_message(channel_id="{message.channel.id}", '
         f'reply_to_message_id="{message.id}", content="...")\n'
         f"   - CLIコマンド: uv --directory {PROJECT_ROOT} run discord-cli send "
@@ -553,6 +725,27 @@ class AntigravityDiscordBot(discord.Client):
         except discord.HTTPException:
             history_msgs = [message]
 
+        ref_msg: discord.Message | None = None
+        if message.reference and message.reference.message_id:
+            ref_id = message.reference.message_id
+            ref_msg = next((m for m in history_msgs if m.id == ref_id), None)
+            if ref_msg is None:
+                try:
+                    ref_msg = await message.channel.fetch_message(ref_id)
+                except discord.HTTPException:
+                    ref_msg = None
+
+        context_msgs: list[discord.Message] = list(history_msgs)
+        if ref_msg is not None and all(m.id != ref_msg.id for m in context_msgs):
+            context_msgs.insert(0, ref_msg)
+        if all(m.id != message.id for m in context_msgs):
+            context_msgs.append(message)
+
+        downloaded_map = await _download_message_attachments(context_msgs)
+        image_paths = select_prompt_images(
+            message, ref_msg, history_msgs, downloaded_map
+        )
+
         event_record = {
             "received_at": datetime.now(timezone.utc).isoformat(),
             "machine_label": self.settings.machine_label,
@@ -565,6 +758,7 @@ class AntigravityDiscordBot(discord.Client):
             "author_is_bot": bool(message.author.bot),
             "chain_depth": chain_depth,
             "content": message.content,
+            "attachments": downloaded_map.get(message.id, []),
         }
         _append_inbox_event(event_record)
 
@@ -573,12 +767,14 @@ class AntigravityDiscordBot(discord.Client):
         except discord.HTTPException:
             pass
 
-        transcript = _format_transcript(history_msgs)
+        transcript = _format_transcript(context_msgs, downloaded_map)
         prompt = _build_agent_prompt(
             settings=self.settings,
             message=message,
             transcript=transcript,
             chain_depth=chain_depth,
+            downloaded_map=downloaded_map,
+            image_paths=image_paths,
         )
         channel_label = getattr(message.channel, "name", "DM")
         title = f"Discord [{self.settings.machine_label}]: #{channel_label}"
@@ -587,6 +783,7 @@ class AntigravityDiscordBot(discord.Client):
             self.settings,
             title=title,
             prompt=prompt,
+            image_paths=image_paths,
         )
         if not ready or not cmd:
             logger.info(

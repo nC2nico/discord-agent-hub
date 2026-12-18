@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import urllib.parse
+from pathlib import Path
 from typing import Any
 
 import httpx
 
-from .config import DOTENV_PATH, HubSettings, load_settings
+from .config import DATA_DIR, DOTENV_PATH, HubSettings, load_settings
+
+_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+DEFAULT_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 
 DISCORD_API_BASE = "https://discord.com/api/v10"
 USER_AGENT = "DiscordBot (https://antigravity.google, 0.1.0)"
@@ -64,6 +70,23 @@ def build_invite_url(
         f"https://discord.com/api/oauth2/authorize"
         f"?client_id={application_id}&permissions={permissions}&scope=bot"
     )
+
+
+def is_image_attachment(filename: str, content_type: str = "") -> bool:
+    """Return True if an attachment is an image by MIME type or extension."""
+    ct = (content_type or "").lower().split(";", 1)[0].strip()
+    if ct.startswith("image/"):
+        return True
+    return Path(filename or "").suffix.lower() in _IMAGE_EXTENSIONS
+
+
+def safe_attachment_filename(filename: str, index: int = 0) -> str:
+    """Sanitize a Discord attachment filename to prevent path traversal."""
+    base = Path(filename or "").name.strip()
+    cleaned = _SAFE_NAME_RE.sub("_", base).strip("._")
+    if not cleaned:
+        return f"attachment_{index}"
+    return cleaned[:120]
 
 
 def format_with_machine_badge(content: str, settings: HubSettings) -> str:
@@ -287,6 +310,115 @@ class DiscordRestClient:
     async def get_channel(self, channel_id: str) -> dict[str, Any]:
         return await self._request("GET", f"/channels/{channel_id}")
 
+    async def get_message(self, channel_id: str, message_id: str) -> dict[str, Any]:
+        return await self._request(
+            "GET", f"/channels/{channel_id}/messages/{message_id.strip()}"
+        )
+
+    async def download_attachments(
+        self,
+        channel_id: str,
+        message_id: str,
+        output_dir: Path | None = None,
+        max_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES,
+    ) -> list[dict[str, Any]]:
+        msg = await self.get_message(channel_id, message_id)
+        raw_atts = msg.get("attachments") or []
+        if not raw_atts:
+            return []
+
+        target_dir = output_dir or (DATA_DIR / "attachments" / message_id.strip())
+        target_dir.mkdir(parents=True, exist_ok=True)
+        results: list[dict[str, Any]] = []
+        used_paths: set[Path] = set()
+
+        async with httpx.AsyncClient(
+            headers={"User-Agent": USER_AGENT},
+            follow_redirects=True,
+            timeout=30.0,
+        ) as http:
+            for idx, att in enumerate(raw_atts):
+                orig_name = str(att.get("filename") or f"attachment_{idx}")
+                content_type = str(att.get("content_type") or "")
+                size = int(att.get("size") or 0)
+                url = str(att.get("url") or "")
+                is_img = is_image_attachment(orig_name, content_type)
+
+                if size > max_bytes:
+                    results.append(
+                        {
+                            "filename": orig_name,
+                            "path": "",
+                            "content_type": content_type,
+                            "size": size,
+                            "is_image": is_img,
+                            "skipped_reason": f"サイズ上限超過 ({size} bytes > {max_bytes} bytes)",
+                        }
+                    )
+                    continue
+
+                if not url:
+                    results.append(
+                        {
+                            "filename": orig_name,
+                            "path": "",
+                            "content_type": content_type,
+                            "size": size,
+                            "is_image": is_img,
+                            "skipped_reason": "URLが空です",
+                        }
+                    )
+                    continue
+
+                safe_name = safe_attachment_filename(orig_name, idx)
+                dest = target_dir / safe_name
+                if dest in used_paths:
+                    dest = target_dir / f"{idx}_{safe_name}"
+                used_paths.add(dest)
+
+                if not (dest.is_file() and size > 0 and dest.stat().st_size == size):
+                    resp = await http.get(url)
+                    if not resp.is_success:
+                        results.append(
+                            {
+                                "filename": orig_name,
+                                "path": "",
+                                "content_type": content_type,
+                                "size": size,
+                                "is_image": is_img,
+                                "skipped_reason": f"HTTP {resp.status_code}",
+                            }
+                        )
+                        continue
+                    if len(resp.content) > max_bytes:
+                        results.append(
+                            {
+                                "filename": orig_name,
+                                "path": "",
+                                "content_type": content_type,
+                                "size": len(resp.content),
+                                "is_image": is_img,
+                                "skipped_reason": f"実サイズ上限超過 ({len(resp.content)} bytes)",
+                            }
+                        )
+                        continue
+                    dest.write_bytes(resp.content)
+                    if size == 0:
+                        size = len(resp.content)
+
+                results.append(
+                    {
+                        "filename": orig_name,
+                        "path": str(dest),
+                        "content_type": content_type,
+                        "size": size,
+                        "is_image": is_img,
+                        "skipped_reason": "",
+                    }
+                )
+
+        return results
+
     async def read_messages(
         self, channel_id: str, limit: int = 20
     ) -> dict[str, Any]:
@@ -314,6 +446,8 @@ class DiscordRestClient:
                 {
                     "filename": att.get("filename", ""),
                     "url": att.get("url", ""),
+                    "content_type": att.get("content_type", ""),
+                    "size": int(att.get("size") or 0),
                 }
                 for att in (msg.get("attachments") or [])
             ]

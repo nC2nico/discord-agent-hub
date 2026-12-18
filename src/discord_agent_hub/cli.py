@@ -199,6 +199,20 @@ async def _run_cli(args: argparse.Namespace) -> int:
             print(f"Left guild: {args.guild}")
             return 0
 
+        if args.command == "download":
+            items = await rest.download_attachments(
+                channel_id=args.channel, message_id=args.message_id
+            )
+            if not items:
+                print("No attachments found.")
+                return 0
+            for item in items:
+                if item["skipped_reason"]:
+                    print(f"SKIP\t{item['filename']}\t{item['skipped_reason']}")
+                else:
+                    print(f"{item['path']}\t{item['content_type']}\t{item['size']}")
+            return 0
+
     except (DiscordConfigError, DiscordAPIError, ValueError) as exc:
         print(exc, file=sys.stderr)
         return 1
@@ -245,6 +259,10 @@ def main(argv: list[str] | None = None) -> None:
 
     p_leave = sub.add_parser("leave-guild", help="Leave a Discord server (guild)")
     p_leave.add_argument("--guild", required=True, help="Target Guild ID to leave")
+
+    p_dl = sub.add_parser("download", help="Download message attachments locally")
+    p_dl.add_argument("--channel", required=True, help="Channel ID")
+    p_dl.add_argument("--message-id", required=True, help="Message ID")
 
     args = parser.parse_args(argv)
     raise SystemExit(asyncio.run(_run_cli(args)))

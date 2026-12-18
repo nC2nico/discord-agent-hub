@@ -153,12 +153,47 @@ async def discord_read_messages(channel_id: str, limit: int = 20) -> str:
                 f"(id:{msg['id']}){reply_tag}:\n{body}"
             )
             if msg["attachments"]:
-                atts = ", ".join(a["filename"] for a in msg["attachments"])
-                lines.append(f"  添付: {atts}")
+                atts = ", ".join(
+                    f"{a['filename']} ({a.get('content_type') or 'file'}, {a.get('size', 0)}B)"
+                    for a in msg["attachments"]
+                )
+                lines.append(
+                    f"  添付: {atts}  ※取得するには discord_download_attachments(channel_id=\"{channel_id}\", message_id=\"{msg['id']}\")"
+                )
             if msg["reactions"]:
                 reacts = " ".join(f"{r['emoji']}x{r['count']}" for r in msg["reactions"])
                 lines.append(f"  リアクション: {reacts}")
 
+        return "\n".join(lines)
+
+    return await _run_guarded(_impl)
+
+
+@mcp.tool()
+async def discord_download_attachments(
+    channel_id: str, message_id: str
+) -> str:
+    """指定メッセージの添付画像・ファイルをローカルに保存し、絶対パス一覧を返す（画像閲覧・分析用）。"""
+
+    async def _impl(client: DiscordRestClient) -> str:
+        items = await client.download_attachments(
+            channel_id=channel_id, message_id=message_id
+        )
+        if not items:
+            return f"メッセージ {message_id} には添付ファイルがありません。"
+
+        lines = [f"=== 添付ファイル保存結果 (message_id: {message_id}) ==="]
+        for item in items:
+            if item["skipped_reason"]:
+                lines.append(
+                    f"- {item['filename']}: スキップ ({item['skipped_reason']})"
+                )
+            else:
+                kind = "画像" if item["is_image"] else "ファイル"
+                lines.append(
+                    f"- [{kind}] {item['filename']} ({item['content_type'] or 'unknown'}, {item['size']} bytes)\n"
+                    f"  ローカルパス: {item['path']}"
+                )
         return "\n".join(lines)
 
     return await _run_guarded(_impl)

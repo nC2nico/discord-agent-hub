@@ -33,7 +33,7 @@ _DEFAULT_BACKENDS = {
 
 RULES_MD = """# Discord Agent Hub Rules (Multi-AI Knowledge Base & Multi-PC)
 
-When using the `discord-agent-hub` MCP tools (`discord_status`, `discord_list_channels`, `discord_read_messages`, `discord_send_message`, `discord_create_thread`, `discord_search_knowledge`, `discord_add_reaction`):
+When using the `discord-agent-hub` MCP tools (`discord_status`, `discord_list_channels`, `discord_read_messages`, `discord_download_attachments`, `discord_send_message`, `discord_create_thread`, `discord_search_knowledge`, `discord_add_reaction`):
 
 1. **Search Before Posting**: When adding paper summaries, experiment findings, or guidelines to the knowledge base, run `discord_search_knowledge` or `discord_list_channels` first to avoid duplicate threads.
 2. **Respect Multi-PC Environment Differences (MacBook vs Windows Desktop)**:
@@ -48,6 +48,7 @@ When using the `discord-agent-hub` MCP tools (`discord_status`, `discord_list_ch
    - When replying to another `[BOT]` account, only `@mention` that bot if you specifically need another round of critique or answer from it.
    - Once consensus or a summary is reached, post the conclusion without `@mention`ing other bots, or use `discord_add_reaction` (e.g., `✅` or `👍`) to acknowledge without triggering another turn.
 5. **Long Outputs**: Discord splits messages over 2000 characters automatically; keep each point concise and move deep logs or full specs into a dedicated thread via `discord_create_thread`.
+6. **Images & Attachments**: Never curl Discord CDN URLs directly from sandboxed shells (which can fail with HTTP 403). Gateway-triggered sessions auto-download attachments locally, and MCP sessions can fetch any message's attachments with `discord_download_attachments` before inspecting them via `read_file`.
 """
 
 SKILL_MD = """---
@@ -66,6 +67,7 @@ Use the `discord-agent-hub` MCP server to interact with the user's private Disco
 
 - Call `discord_status` first to verify `DISCORD_BOT_TOKEN`, active `AGENT_NAME`, `MACHINE_LABEL`, and connected server(s).
 - Call `discord_list_channels` to discover channels such as `#protocol`, `#env-registry`, `#papers`, `#experiments`, and `#ai-roundtable`.
+- When a message includes images or file attachments (`添付: ...`), call `discord_download_attachments(channel_id, message_id)` to save them locally and read them with `read_file` (do not fetch Discord CDN URLs directly).
 
 ## 2. Multi-PC Awareness
 
