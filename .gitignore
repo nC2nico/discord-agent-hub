@@ -1,0 +1,10 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+data/
+*.log
+*.pid
+.mcp.json
+.DS_Store

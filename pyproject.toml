@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "discord-agent-hub"
+version = "0.1.0"
+description = "Antigravity Discord Bot & MCP integration for multi-AI knowledge base and exchange"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+  "discord.py>=2.4.0",
+  "mcp>=1.2.0",
+  "httpx>=0.27.0",
+  "python-dotenv>=1.0.1",
+]
+
+[project.scripts]
+discord-mcp = "discord_agent_hub.mcp_server:main"
+discord-bot = "discord_agent_hub.gateway_bot:main"
+discord-cli = "discord_agent_hub.cli:main"
+verify-discord = "discord_agent_hub.cli:verify_main"
+bot-ctl = "discord_agent_hub.bot_ctl:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/discord_agent_hub"]
