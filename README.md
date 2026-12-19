@@ -94,6 +94,26 @@ uv run discord-cli workspace list
 
 Discord の各チャンネルで `!workspace` または `/workspace here` と送ると、そのチャンネルがどのフォルダに紐付いているかを即座に確認できます（ひな形は [workspaces.example.json](workspaces.example.json)）。
 
+## 複数 AI ディベート（`/debate`）と過去履歴の参照
+
+### 1. `/debate` — 独立提案 → 相互批評 → 統合結論の自動進行
+
+1 回のコマンドで、複数 AI への **Round 1（他 AI を見ない独立アイデア提案）** → **Round 2 以降（相互批評・差分評価・統合改善案）** → **最終まとめ（合意点・割れた論点・次アクション）** をループ暴走なしで進行できます。
+
+- `/debate topic:"議題・質問"` — 既知の相手 Bot を自動選択して公開スレッド `[議論] ...` で開始（既定 2 ラウンド＋最終まとめ）
+- 主なオプション: `partner` / `partner2`（参加 Bot 明示指定）、`rounds`（1 / 2 / 3）、`reference`（参照 URL・補足メモ）、`create_thread`（True / False）、`synthesize`（True / False）
+
+### 2. 手軽に過去履歴を持ち込む 4 つの方法
+
+| 方法 | 使い方 | 挙動 |
+| --- | --- | --- |
+| **メッセージURL貼り付け** | 対象メッセージのリンクをコピーして送信 | 対象メッセージ＋前後 ±2 件と添付画像を自動展開 |
+| **チャンネル/スレッドURL・`#メンション`** | 過去スレッド URL や `<#チャンネルID>` を記載 | スレッド親投稿＋最新 8 件（トークン上限付き）を自動展開 |
+| **Discordの「転送（Forward）」** | 過去メッセージをBotへ転送 | 転送元テキストと添付画像/ファイルを自動抽出 |
+| **MCP / CLI からの直接取得** | `discord_read_url` / `discord-cli read-url --url <URL>` | エージェントから追加で前後文脈・添付情報をオンデマンド取得 |
+
+*(1 ターンあたり自動展開は最大 4 件・各ブロック上限 2,500 文字でトークン消費を抑制します)*
+
 ## License
 
 [MIT License](LICENSE)

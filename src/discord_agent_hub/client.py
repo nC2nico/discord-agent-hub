@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 
 from .config import DATA_DIR, DOTENV_PATH, HubSettings, load_settings
+from .references import parse_single_discord_url
 
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -70,6 +71,40 @@ def build_invite_url(
         f"https://discord.com/api/oauth2/authorize"
         f"?client_id={application_id}&permissions={permissions}&scope=bot%20applications.commands"
     )
+
+
+def _collect_raw_attachments(msg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Collect attachments from a message and any Discord forwarded message_snapshots."""
+    collected: list[dict[str, Any]] = list(msg.get("attachments") or [])
+    for snap in msg.get("message_snapshots") or []:
+        if not isinstance(snap, dict):
+            continue
+        snap_msg = snap.get("message") or {}
+        if isinstance(snap_msg, dict):
+            collected.extend(snap_msg.get("attachments") or [])
+    return collected
+
+
+def _extract_rest_message_text(msg: dict[str, Any]) -> tuple[str, int]:
+    """Combine a REST message's content with any forwarded message_snapshots text."""
+    parts: list[str] = []
+    content = (msg.get("content") or "").strip()
+    if content:
+        parts.append(content)
+    snap_count = 0
+    for snap in msg.get("message_snapshots") or []:
+        if not isinstance(snap, dict):
+            continue
+        snap_msg = snap.get("message") or {}
+        if not isinstance(snap_msg, dict):
+            continue
+        snap_count += 1
+        snap_content = (snap_msg.get("content") or "").strip()
+        if snap_content:
+            parts.append(f"[転送元メッセージ]:\n{snap_content}")
+        elif snap_msg.get("attachments") or snap_msg.get("embeds"):
+            parts.append("[転送元メッセージ]: (添付または埋め込みのみ)")
+    return "\n\n".join(parts), snap_count
 
 
 def is_image_attachment(filename: str, content_type: str = "") -> bool:
@@ -323,7 +358,7 @@ class DiscordRestClient:
         max_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES,
     ) -> list[dict[str, Any]]:
         msg = await self.get_message(channel_id, message_id)
-        raw_atts = msg.get("attachments") or []
+        raw_atts = _collect_raw_attachments(msg)
         if not raw_atts:
             return []
 
@@ -419,79 +454,160 @@ class DiscordRestClient:
 
         return results
 
+    def _format_rest_message(
+        self, msg: dict[str, Any], my_id: str
+    ) -> tuple[dict[str, Any], bool]:
+        author = msg.get("author") or {}
+        author_id = str(author.get("id", ""))
+        is_bot = bool(author.get("bot", False))
+        content, snap_count = _extract_rest_message_text(msg)
+        embeds = msg.get("embeds") or []
+        raw_atts = _collect_raw_attachments(msg)
+        attachments = [
+            {
+                "filename": att.get("filename", ""),
+                "url": att.get("url", ""),
+                "content_type": att.get("content_type", ""),
+                "size": int(att.get("size") or 0),
+            }
+            for att in raw_atts
+        ]
+        reactions = [
+            {
+                "emoji": (r.get("emoji") or {}).get("name", ""),
+                "count": r.get("count", 0),
+            }
+            for r in (msg.get("reactions") or [])
+        ]
+        ref = msg.get("message_reference") or {}
+
+        suspected = (
+            author_id != my_id
+            and not content
+            and not embeds
+            and not attachments
+            and snap_count == 0
+            and int(msg.get("type", 0)) in (0, 19)
+        )
+
+        return (
+            {
+                "id": str(msg.get("id", "")),
+                "author_id": author_id,
+                "author_name": author.get("global_name")
+                or author.get("username")
+                or "Unknown",
+                "is_bot": is_bot,
+                "timestamp": msg.get("timestamp", ""),
+                "content": content,
+                "reply_to_id": str(ref.get("message_id"))
+                if ref.get("message_id")
+                else None,
+                "embeds_count": len(embeds),
+                "forwarded_count": snap_count,
+                "attachments": attachments,
+                "reactions": reactions,
+            },
+            suspected,
+        )
+
     async def read_messages(
-        self, channel_id: str, limit: int = 20
+        self,
+        channel_id: str,
+        limit: int = 20,
+        around_message_id: str = "",
     ) -> dict[str, Any]:
         clamped = min(max(int(limit), 1), 100)
         me = await self.get_me()
         my_id = str(me.get("id", ""))
 
+        params: dict[str, Any] = {"limit": clamped}
+        around_id = around_message_id.strip()
+        if around_id:
+            params["around"] = around_id
+
         raw_messages = await self._request(
             "GET",
             f"/channels/{channel_id}/messages",
-            params={"limit": clamped},
+            params=params,
         )
         items = list(reversed(raw_messages or []))
 
         formatted: list[dict[str, Any]] = []
         suspected_missing_intent = False
-
         for msg in items:
-            author = msg.get("author") or {}
-            author_id = str(author.get("id", ""))
-            is_bot = bool(author.get("bot", False))
-            content = msg.get("content") or ""
-            embeds = msg.get("embeds") or []
-            attachments = [
-                {
-                    "filename": att.get("filename", ""),
-                    "url": att.get("url", ""),
-                    "content_type": att.get("content_type", ""),
-                    "size": int(att.get("size") or 0),
-                }
-                for att in (msg.get("attachments") or [])
-            ]
-            reactions = [
-                {
-                    "emoji": (r.get("emoji") or {}).get("name", ""),
-                    "count": r.get("count", 0),
-                }
-                for r in (msg.get("reactions") or [])
-            ]
-            ref = msg.get("message_reference") or {}
-
-            if (
-                author_id != my_id
-                and not content
-                and not embeds
-                and not attachments
-                and int(msg.get("type", 0)) in (0, 19)
-            ):
+            entry, suspected = self._format_rest_message(msg, my_id)
+            if suspected:
                 suspected_missing_intent = True
-
-            formatted.append(
-                {
-                    "id": str(msg.get("id", "")),
-                    "author_id": author_id,
-                    "author_name": author.get("global_name")
-                    or author.get("username")
-                    or "Unknown",
-                    "is_bot": is_bot,
-                    "timestamp": msg.get("timestamp", ""),
-                    "content": content,
-                    "reply_to_id": str(ref.get("message_id"))
-                    if ref.get("message_id")
-                    else None,
-                    "embeds_count": len(embeds),
-                    "attachments": attachments,
-                    "reactions": reactions,
-                }
-            )
+            formatted.append(entry)
 
         return {
             "channel_id": channel_id,
             "messages": formatted,
             "possible_missing_message_content_intent": suspected_missing_intent,
+        }
+
+    async def read_by_url(
+        self, url: str, around: int = 3, limit: int = 12
+    ) -> dict[str, Any]:
+        """Fetch message (+ surrounding context) or recent channel/thread history from a Discord URL."""
+        ref = parse_single_discord_url(url)
+        if ref is None:
+            raise ValueError(
+                "有効なDiscordのメッセージURLまたはチャンネル/スレッドURLを指定してください "
+                "(例: https://discord.com/channels/<guild>/<channel>/<message>)。"
+            )
+
+        channel_name = ""
+        try:
+            ch_info = await self.get_channel(ref.channel_id)
+            channel_name = str(ch_info.get("name") or "")
+        except DiscordAPIError:
+            channel_name = ""
+
+        if ref.kind == "message":
+            fetch_limit = min(max(int(around) * 2 + 1, 1), 100)
+            res = await self.read_messages(
+                ref.channel_id,
+                limit=fetch_limit,
+                around_message_id=ref.message_id,
+            )
+            messages = res["messages"]
+            if not any(m["id"] == ref.message_id for m in messages):
+                try:
+                    me = await self.get_me()
+                    raw_target = await self.get_message(ref.channel_id, ref.message_id)
+                    target_entry, _ = self._format_rest_message(
+                        raw_target, str(me.get("id", ""))
+                    )
+                    messages.append(target_entry)
+                    messages.sort(key=lambda m: int(m["id"]) if m["id"].isdigit() else 0)
+                except DiscordAPIError:
+                    pass
+            return {
+                "kind": "message",
+                "guild_id": ref.guild_id,
+                "channel_id": ref.channel_id,
+                "channel_name": channel_name,
+                "target_message_id": ref.message_id,
+                "messages": messages,
+                "possible_missing_message_content_intent": res[
+                    "possible_missing_message_content_intent"
+                ],
+            }
+
+        clamped_limit = min(max(int(limit), 1), 100)
+        res = await self.read_messages(ref.channel_id, limit=clamped_limit)
+        return {
+            "kind": "channel",
+            "guild_id": ref.guild_id,
+            "channel_id": ref.channel_id,
+            "channel_name": channel_name,
+            "target_message_id": "",
+            "messages": res["messages"],
+            "possible_missing_message_content_intent": res[
+                "possible_missing_message_content_intent"
+            ],
         }
 
     async def send_message(

@@ -33,7 +33,7 @@ _DEFAULT_BACKENDS = {
 
 RULES_MD = """# Discord Agent Hub Rules (Multi-AI Knowledge Base & Multi-PC)
 
-When using the `discord-agent-hub` MCP tools (`discord_status`, `discord_list_channels`, `discord_list_workspaces`, `discord_read_messages`, `discord_download_attachments`, `discord_send_message`, `discord_create_thread`, `discord_search_knowledge`, `discord_add_reaction`):
+When using the `discord-agent-hub` MCP tools (`discord_status`, `discord_list_channels`, `discord_list_workspaces`, `discord_read_messages`, `discord_read_url`, `discord_download_attachments`, `discord_send_message`, `discord_create_thread`, `discord_search_knowledge`, `discord_add_reaction`):
 
 1. **Search Before Posting**: When adding paper summaries, experiment findings, or guidelines to the knowledge base, run `discord_search_knowledge` or `discord_list_channels` first to avoid duplicate threads.
 2. **Respect Multi-PC Environment Differences (MacBook vs Windows Desktop)**:
@@ -50,6 +50,7 @@ When using the `discord-agent-hub` MCP tools (`discord_status`, `discord_list_ch
 5. **Long Outputs**: Discord splits messages over 2000 characters automatically; keep each point concise and move deep logs or full specs into a dedicated thread via `discord_create_thread`.
 6. **Images & Attachments**: Never curl Discord CDN URLs directly from sandboxed shells (which can fail with HTTP 403). Gateway-triggered sessions auto-download attachments locally, and MCP sessions can fetch any message's attachments with `discord_download_attachments` before inspecting them via `read_file`.
 7. **Category/Channel Workspace Bindings**: Check `discord_list_workspaces` (or the `📁 ->` annotation in `discord_list_channels`) to know which local project folder is bound to each Discord category/channel on this PC. When a prompt includes a bound workspace block, treat that folder as the implicit project root unless the user explicitly overrides it.
+8. **History Reference Pulling (`/debate` & Pasted URLs)**: Pasted Discord message URLs, channel/thread URLs, `<#channel_id>` mentions, and forwarded messages are auto-expanded into prompt context. For additional links mentioned during a task, call `discord_read_url(url)` (or `discord_read_messages` with `around_message_id`). During `/debate` Round 1/2/3, follow the round directive and omit `@mention` to peer bots so the orchestrator cleanly manages turn order and synthesis.
 """
 
 SKILL_MD = """---
@@ -70,6 +71,7 @@ Use the `discord-agent-hub` MCP server to interact with the user's private Disco
 - Call `discord_list_channels` to discover channels such as `#protocol`, `#env-registry`, `#papers`, `#experiments`, and `#ai-roundtable` (along with any bound local workspace folders marked `📁 ->`).
 - Call `discord_list_workspaces` to inspect this PC's Discord category/channel ↔ project folder bindings (`~/.discord-agent-hub/workspaces.json`).
 - When a message includes images or file attachments (`添付: ...`), call `discord_download_attachments(channel_id, message_id)` to save them locally and read them with `read_file` (do not fetch Discord CDN URLs directly).
+- When a user references another message or channel via a Discord URL (`https://discord.com/channels/...`), call `discord_read_url(url)` to inspect the target message and its surrounding context (plus forwarded snapshots and attachment hints).
 
 ## 2. Multi-PC Awareness
 

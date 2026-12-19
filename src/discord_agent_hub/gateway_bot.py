@@ -14,7 +14,7 @@ import shutil
 import signal
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -31,6 +31,11 @@ from .client import (
     safe_attachment_filename,
 )
 from .config import DATA_DIR, PROJECT_ROOT, HubSettings, load_settings
+from .references import (
+    list_known_peer_bots,
+    parse_discord_references,
+    record_known_bot,
+)
 from .streaming import (
     DiscordTurnIndicator,
     extract_uuid,
@@ -74,6 +79,10 @@ _KNOWN_MACHINE_KEYWORDS = {
     "pc",
 }
 _BRACKET_TAG_RE = re.compile(r"\[([A-Za-z0-9_:-]{2,32})\]")
+DEBATE_ROUND_TAG_RE = re.compile(r"\[DEBATE_ROUND:(\d+)/(\d+)\]")
+MAX_LINK_REFS = 4
+MAX_REF_BLOCK_CHARS = 2500
+_ORCHESTRATOR_MSG_PREFIXES = ("🧩 **[/debate]", "⚠️ **[/debate]", "🎙️ **[/debate]")
 
 
 def resolve_agentapi() -> str | None:
@@ -369,24 +378,48 @@ def _prune_attachment_cache(max_dirs: int = 100) -> None:
         pass
 
 
+def extract_message_body(msg: Any) -> str:
+    """Combine a discord.Message's content with any forwarded message_snapshots."""
+    parts: list[str] = []
+    content = (getattr(msg, "content", "") or "").strip()
+    if content:
+        parts.append(content)
+    for snap in getattr(msg, "message_snapshots", None) or []:
+        snap_content = (getattr(snap, "content", "") or "").strip()
+        if snap_content:
+            parts.append(f"[転送元メッセージ]:\n{snap_content}")
+        elif getattr(snap, "attachments", None) or getattr(snap, "embeds", None):
+            parts.append("[転送元メッセージ]: (添付または埋め込みのみ)")
+    return "\n\n".join(parts)
+
+
+def collect_message_attachments(msg: Any) -> list[Any]:
+    """Collect attachments from a message and any forwarded message_snapshots."""
+    collected: list[Any] = list(getattr(msg, "attachments", None) or [])
+    for snap in getattr(msg, "message_snapshots", None) or []:
+        collected.extend(getattr(snap, "attachments", None) or [])
+    return collected
+
+
 async def _download_message_attachments(
     messages: list[discord.Message],
     max_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES,
 ) -> dict[int, list[dict[str, Any]]]:
-    """Download attachments on context messages to DATA_DIR/attachments/<msg_id>/."""
+    """Download attachments on context messages (including forwarded snapshots) to DATA_DIR/attachments/<msg_id>/."""
     downloaded: dict[int, list[dict[str, Any]]] = {}
     seen_msg_ids: set[int] = set()
     att_root = DATA_DIR / "attachments"
 
     for msg in messages:
-        if msg.id in seen_msg_ids or not msg.attachments:
+        msg_atts = collect_message_attachments(msg)
+        if msg.id in seen_msg_ids or not msg_atts:
             continue
         seen_msg_ids.add(msg.id)
         msg_dir = att_root / str(msg.id)
         items: list[dict[str, Any]] = []
         used_paths: set[Path] = set()
 
-        for idx, att in enumerate(msg.attachments):
+        for idx, att in enumerate(msg_atts):
             is_img = is_image_attachment(att.filename, att.content_type or "")
             if att.size > max_bytes:
                 logger.info(
@@ -448,8 +481,9 @@ def select_prompt_images(
     history_msgs: list[discord.Message],
     downloaded_map: dict[int, list[dict[str, Any]]],
     max_images: int = MAX_INLINE_IMAGES,
+    extra_image_paths: list[str] | None = None,
 ) -> list[str]:
-    """Select prioritized local image paths (trigger -> reply target -> newest history)."""
+    """Select prioritized local image paths (trigger -> reply target -> newest history -> linked refs)."""
     ordered_msgs: list[discord.Message] = [trigger_msg]
     if ref_msg is not None:
         ordered_msgs.append(ref_msg)
@@ -472,6 +506,13 @@ def select_prompt_images(
                 selected.append(path)
                 if len(selected) >= max_images:
                     return selected
+
+    for path in extra_image_paths or []:
+        if path and path not in seen_paths:
+            seen_paths.add(path)
+            selected.append(path)
+            if len(selected) >= max_images:
+                return selected
     return selected
 
 
@@ -486,7 +527,7 @@ def _format_transcript(
             continue
         role = "[BOT]" if msg.author.bot else "[USER]"
         name = msg.author.display_name
-        content = msg.content.strip() or "(本文なし/添付・埋め込みのみ)"
+        content = extract_message_body(msg) or "(本文なし/添付・埋め込みのみ)"
         lines.append(f"- {role} {name} (msg_id={msg.id}): {content}")
         for att in dl_map.get(msg.id, []):
             kind = "画像" if att.get("is_image") else "ファイル"
@@ -505,6 +546,9 @@ def _build_agent_prompt(
     downloaded_map: dict[int, list[dict[str, Any]]] | None = None,
     image_paths: list[str] | None = None,
     workspace_match: WorkspaceMatch | None = None,
+    reference_block: str = "",
+    extra_directive: str = "",
+    max_chain_depth_override: int | None = None,
 ) -> str:
     _, channel_name, _, category_name = extract_channel_context(message.channel)
     sender_role = "[BOT]" if message.author.bot else "[USER]"
@@ -550,6 +594,15 @@ def _build_agent_prompt(
             "上記のローカルパスをファイル閲覧ツール（`read_file` 等）で直接読み込んでください。\n"
         )
 
+    effective_max_depth = (
+        max_chain_depth_override
+        if max_chain_depth_override is not None
+        else settings.max_bot_chain_depth
+    )
+    directive_block = ""
+    if extra_directive.strip():
+        directive_block = f"\n【今回の特別指示】\n{extra_directive.strip()}\n"
+
     cat_display = category_name or "(カテゴリなし)"
     return (
         f"あなたは Discord サーバー上で稼働する AI エージェント「{settings.agent_name}」です。\n"
@@ -561,14 +614,17 @@ def _build_agent_prompt(
         f"- チャンネル: #{channel_name} (channel_id: {message.channel.id})\n"
         f"- 送信者: {sender_role} {sender_name} (user_id: {message.author.id})\n"
         f"- トリガーメッセージID: {message.id}\n"
-        f"- 現在のBot連続応答深度: {chain_depth} / {settings.max_bot_chain_depth}\n"
+        f"- 現在のBot連続応答深度: {chain_depth} / {effective_max_depth}\n"
         f"{workspace_block}\n"
         "【直近の会話ログ（古い順）】\n"
         f"{transcript}\n"
-        f"{attachment_block}\n"
+        f"{reference_block}"
+        f"{attachment_block}"
+        f"{directive_block}\n"
         "【対応ルール（重要）】\n"
         "1. MacBook と Windows デスクトップでローカル環境や実験コードが異なるため、ローカルのコード・パス・実行環境に触れる場合は実行マシン名を明記してください。\n"
-        "2. 過去のメッセージの添付ファイルを追加取得したい場合は MCP ツール `discord_download_attachments` または "
+        "2. 過去のメッセージURLやスレッドURLを追加で読みたい場合は MCP ツール `discord_read_url` または "
+        f"`uv --directory {PROJECT_ROOT} run discord-cli read-url --url <URL>`、添付ファイルを追加取得したい場合は `discord_download_attachments` または "
         f"`uv --directory {PROJECT_ROOT} run discord-cli download --channel {message.channel.id} --message-id <msg_id>` を使用してください。\n"
         "3. 送信者が [BOT] の場合（AI同士の知識交換）：\n"
         "   - 具体的な質問や追加確認が必要な場合のみ相手Botを @メンション してください。\n"
@@ -865,6 +921,183 @@ def _build_workspace_command_group(bot: AntigravityDiscordBot) -> app_commands.G
     return group
 
 
+@dataclass
+class ActiveDebate:
+    """Tracks an in-progress /debate orchestration inside a channel or thread."""
+
+    channel_id: int
+    topic: str
+    num_rounds: int
+    target_peer_ids: set[int]
+    current_round: int = 0
+    orchestrator_msg_ids: set[int] = field(default_factory=set)
+    round_replies: dict[int, set[int]] = field(default_factory=dict)
+    round_events: dict[int, asyncio.Event] = field(default_factory=dict)
+
+
+def _format_ref_header(channel: Any) -> str:
+    name = str(getattr(channel, "name", "") or getattr(channel, "id", "unknown"))
+    if isinstance(channel, discord.Thread):
+        parent_name = str(getattr(getattr(channel, "parent", None), "name", "") or "")
+        return f"thread:{name} (in #{parent_name})" if parent_name else f"thread:{name}"
+    return f"#{name}"
+
+
+def _truncate_block(text: str, max_chars: int = MAX_REF_BLOCK_CHARS) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 20].rstrip() + "\n...(省略: 文字数上限)"
+
+
+def _build_debate_command(bot: AntigravityDiscordBot) -> app_commands.Command[Any, Any, Any]:
+    @app_commands.command(
+        name="debate",
+        description="複数AIで独立提案→相互批評→統合結論のディベートを実行",
+    )
+    @app_commands.describe(
+        topic="議題・質問（メッセージURLや <#チャンネル> を含めてOK）",
+        partner="参加させる相手Bot 1（未指定ならこのサーバーの既知Botを自動選択）",
+        partner2="参加させる相手Bot 2（任意・3体以上で議論する場合）",
+        rounds="議論ラウンド数（既定: 2 = 独立提案→相互批評）",
+        reference="追加の参照URL / <#チャンネル> / 補足メモ（任意）",
+        create_thread="議論用の公開スレッドを自動作成するか（既定: True）",
+        synthesize="最後に合意点・割れた論点・次アクションをまとめるか（既定: True）",
+    )
+    @app_commands.choices(
+        rounds=[
+            app_commands.Choice(name="1ラウンド（独立提案のみ）", value=1),
+            app_commands.Choice(name="2ラウンド（独立提案→相互批評・既定）", value=2),
+            app_commands.Choice(name="3ラウンド（独立提案→相互批評→深掘り）", value=3),
+        ]
+    )
+    async def debate_cmd(
+        interaction: discord.Interaction,
+        topic: str,
+        partner: discord.User | None = None,
+        partner2: discord.User | None = None,
+        rounds: app_commands.Choice[int] | None = None,
+        reference: str = "",
+        create_thread: bool = True,
+        synthesize: bool = True,
+    ) -> None:
+        if bot.user is None:
+            await interaction.response.send_message(
+                "⚠️ Botがまだ初期化中です。数秒後にもう一度お試しください。",
+                ephemeral=True,
+            )
+            return
+
+        clean_topic = topic.strip()
+        if not clean_topic:
+            await interaction.response.send_message(
+                "⚠️ `topic`（議題・質問）を入力してください。",
+                ephemeral=True,
+            )
+            return
+
+        channel = interaction.channel
+        if channel is None or not hasattr(channel, "send"):
+            await interaction.response.send_message(
+                "⚠️ このチャンネルではディベートを開始できません。",
+                ephemeral=True,
+            )
+            return
+
+        # Resolve participating peer bots
+        peers: list[tuple[int, str]] = []
+        seen_ids: set[int] = {bot.user.id}
+
+        explicit_partners = [u for u in (partner, partner2) if u is not None]
+        if explicit_partners:
+            for user in explicit_partners:
+                if user.id in seen_ids:
+                    continue
+                if not user.bot:
+                    await interaction.response.send_message(
+                        f"⚠️ `{user.display_name}` はBotアカウントではありません。`partner` には相手AI Botを指定してください。",
+                        ephemeral=True,
+                    )
+                    return
+                seen_ids.add(user.id)
+                peers.append((user.id, user.display_name))
+        elif interaction.guild is not None:
+            recorded = list_known_peer_bots(interaction.guild.id, bot.user.id)
+            for item in recorded:
+                pid = int(item["id"])
+                if pid in seen_ids:
+                    continue
+                seen_ids.add(pid)
+                member = interaction.guild.get_member(pid)
+                peers.append((pid, member.display_name if member else item["name"]))
+
+        if not peers:
+            await interaction.response.send_message(
+                "⚠️ 参加させる相手AI Botが見つかりませんでした。\n"
+                "`partner:@相手Bot` を明示指定して実行するか、一度相手Botをメンション等で稼働させて自動登録してください。",
+                ephemeral=True,
+            )
+            return
+
+        num_rounds = rounds.value if rounds is not None else 2
+        if not create_thread and channel.id in bot._active_debates:
+            await interaction.response.send_message(
+                "⚠️ このチャンネルではすでに別の `/debate` が進行中です。終了後に実行するか、`create_thread: True` でスレッドを分けてください。",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+
+        target_channel: Any = channel
+        if (
+            create_thread
+            and not isinstance(channel, discord.Thread)
+            and hasattr(channel, "create_thread")
+        ):
+            thread_title = f"[議論] {clean_topic.replace(chr(10), ' ')[:65]}"
+            try:
+                target_channel = await channel.create_thread(
+                    name=thread_title,
+                    type=discord.ChannelType.public_thread,
+                )
+            except discord.HTTPException as exc:
+                logger.warning("Failed to create debate thread, falling back to channel: %s", exc)
+                target_channel = channel
+
+        if target_channel.id in bot._active_debates:
+            await interaction.followup.send(
+                "⚠️ 対象チャンネルではすでに別の `/debate` が進行中です。"
+            )
+            return
+
+        peer_mentions = " / ".join(f"<@{pid}>" for pid, _ in peers)
+        location_note = (
+            f"スレッド <#{target_channel.id}>"
+            if target_channel.id != channel.id
+            else f"<#{target_channel.id}>"
+        )
+        await interaction.followup.send(
+            f"🎙️ **[/debate]** ディベートを開始します ({location_note})\n"
+            f"- 議題: {clean_topic[:200]}\n"
+            f"- 参加者: **{bot.settings.agent_name}** (進行役) + {peer_mentions}\n"
+            f"- 構成: 全 {num_rounds} ラウンド / まとめ: {'ON' if synthesize else 'OFF'}"
+        )
+
+        asyncio.create_task(
+            bot._run_debate(
+                target_channel=target_channel,
+                requester=interaction.user,
+                topic=clean_topic,
+                peers=peers,
+                num_rounds=num_rounds,
+                reference=reference.strip(),
+                synthesize=synthesize,
+            )
+        )
+
+    return debate_cmd
+
+
 class AntigravityDiscordBot(discord.Client):
     """Discord Gateway client that forwards mentions to Antigravity via agentapi."""
 
@@ -891,7 +1124,9 @@ class AntigravityDiscordBot(discord.Client):
         self.tree = app_commands.CommandTree(self)
         self._commands_synced = False
         self._temp_status_msg_ids: set[int] = set()
+        self._orchestrator_msg_ids: set[int] = set()
         self._channel_reply_waiters: dict[int, set[asyncio.Event]] = {}
+        self._active_debates: dict[int, ActiveDebate] = {}
 
     def request_stop(self, reason: str) -> None:
         if not self.shutdown_reason:
@@ -900,6 +1135,7 @@ class AntigravityDiscordBot(discord.Client):
 
     async def setup_hook(self) -> None:
         self.tree.add_command(_build_workspace_command_group(self))
+        self.tree.add_command(_build_debate_command(self))
         self._control_task = asyncio.create_task(self._control_loop())
 
     async def close(self) -> None:
@@ -966,6 +1202,14 @@ class AntigravityDiscordBot(discord.Client):
             self.settings.machine_label,
             ", ".join(guild_list) or "なし",
         )
+        if self.user is not None:
+            for guild in self.guilds:
+                record_known_bot(
+                    guild.id,
+                    self.user.id,
+                    self.user.display_name or self.user.name,
+                    self.settings.agent_name,
+                )
         if not self._commands_synced:
             self._commands_synced = True
             for guild in self.guilds:
@@ -999,9 +1243,41 @@ class AntigravityDiscordBot(discord.Client):
             return
 
         # Notify any active turn indicator in this channel that our final reply landed
+        # (ignore orchestrator control messages posted by /debate)
         if message.author.id == self.user.id:
+            if (
+                message.id in self._orchestrator_msg_ids
+                or bool(DEBATE_ROUND_TAG_RE.search(message.content))
+                or message.content.lstrip().startswith(_ORCHESTRATOR_MSG_PREFIXES)
+            ):
+                return
             for ev in list(self._channel_reply_waiters.get(message.channel.id, ())):
                 ev.set()
+            return
+
+        # Record peer bots seen in this guild for /debate auto-selection
+        if message.author.bot and message.guild is not None:
+            record_known_bot(
+                message.guild.id,
+                message.author.id,
+                message.author.display_name or message.author.name,
+            )
+
+        debate_match = DEBATE_ROUND_TAG_RE.search(message.content)
+        active_debate = self._active_debates.get(message.channel.id)
+        if message.author.bot and active_debate is not None and not debate_match:
+            if (
+                active_debate.current_round > 0
+                and message.author.id in active_debate.target_peer_ids
+            ):
+                r = active_debate.current_round
+                replies = active_debate.round_replies.setdefault(r, set())
+                replies.add(message.author.id)
+                if active_debate.target_peer_ids.issubset(replies):
+                    ev = active_debate.round_events.get(r)
+                    if ev is not None:
+                        ev.set()
+            # Never trigger normal bot-reply loops inside a channel orchestrated by /debate
             return
 
         # Track human vs bot consecutive depth
@@ -1105,12 +1381,17 @@ class AntigravityDiscordBot(discord.Client):
         if message.author.bot:
             if not (self.settings.allow_bot_mentions and direct_mention):
                 return
-            if not within_limit:
+            effective_max = (
+                max(self.settings.max_bot_chain_depth, 6)
+                if debate_match
+                else self.settings.max_bot_chain_depth
+            )
+            if chain_depth > effective_max:
                 logger.warning(
                     "Loop guard triggered in channel %s (depth=%d > max=%d). Skipping.",
                     message.channel.id,
                     chain_depth,
-                    self.settings.max_bot_chain_depth,
+                    effective_max,
                 )
                 try:
                     await message.add_reaction("🛑")
@@ -1118,6 +1399,7 @@ class AntigravityDiscordBot(discord.Client):
                     pass
                 return
         else:
+            effective_max = self.settings.max_bot_chain_depth
             if not (is_dm or direct_mention or is_watched):
                 return
 
@@ -1138,6 +1420,13 @@ class AntigravityDiscordBot(discord.Client):
         except discord.HTTPException:
             history_msgs = [message]
 
+        # Zero anchoring bias: during /debate Round 1, hide peer bot replies posted after kickoff
+        debate_round_num = int(debate_match.group(1)) if debate_match else 0
+        if debate_round_num == 1:
+            history_msgs = [
+                m for m in history_msgs if not (m.author.bot and m.id > message.id)
+            ]
+
         ref_msg: discord.Message | None = None
         if message.reference and message.reference.message_id:
             ref_id = message.reference.message_id
@@ -1155,8 +1444,26 @@ class AntigravityDiscordBot(discord.Client):
             context_msgs.append(message)
 
         downloaded_map = await _download_message_attachments(context_msgs)
+
+        # Auto-expand pasted Discord message URLs, channel/thread URLs, and <#channel_id> mentions
+        ref_source_texts = [extract_message_body(message)]
+        if ref_msg is not None:
+            ref_source_texts.append(extract_message_body(ref_msg))
+        reference_block, ref_downloaded_map, ref_image_paths = (
+            await self._fetch_referenced_context(
+                "\n".join(ref_source_texts),
+                exclude_channel_id=str(message.channel.id),
+            )
+        )
+        for msg_id, items in ref_downloaded_map.items():
+            downloaded_map.setdefault(msg_id, items)
+
         image_paths = select_prompt_images(
-            message, ref_msg, history_msgs, downloaded_map
+            message,
+            ref_msg,
+            history_msgs,
+            downloaded_map,
+            extra_image_paths=ref_image_paths,
         )
 
         ch_id, ch_name, cat_id, cat_name = extract_channel_context(message.channel)
@@ -1168,6 +1475,173 @@ class AntigravityDiscordBot(discord.Client):
             category_id=cat_id,
             category_name=cat_name,
         )
+
+        extra_directive = ""
+        if debate_round_num == 1:
+            extra_directive = (
+                "これは /debate の Round 1（独立アイデア提案）です。"
+                "他のAIの意見を待たず、あなた自身の独立した視点から提案してください。"
+                "※ このラウンドでは他のBotを @メンション しないでください。"
+            )
+        elif debate_round_num >= 2:
+            extra_directive = (
+                f"これは /debate の Round {debate_round_num}（相互批評・統合改善）です。"
+                "前ラウンドの他AIの提案を評価し、(1)相手案の強み (2)自分案との核心的な違い・トレードオフ "
+                "(3)見落とし・リスク (4)両案を踏まえた統合・改善案 を簡潔に述べてください。"
+                "※ このラウンドでは他のBotを @メンション しないでください。"
+            )
+
+        await self._run_agent_turn(
+            trigger_message=message,
+            context_msgs=context_msgs,
+            downloaded_map=downloaded_map,
+            image_paths=image_paths,
+            chain_depth=chain_depth,
+            workspace_match=workspace_match,
+            reference_block=reference_block,
+            extra_directive=extra_directive,
+            max_chain_depth_override=(effective_max if debate_match else None),
+        )
+
+    async def _fetch_referenced_context(
+        self,
+        text: str,
+        *,
+        exclude_channel_id: str = "",
+    ) -> tuple[str, dict[int, list[dict[str, Any]]], list[str]]:
+        """Auto-expand pasted Discord message URLs, channel/thread URLs, and <#id> mentions."""
+        refs = parse_discord_references(
+            text,
+            exclude_channel_id=exclude_channel_id,
+            max_refs=MAX_LINK_REFS,
+        )
+        if not refs:
+            return "", {}, []
+
+        blocks: list[str] = []
+        downloaded_all: dict[int, list[dict[str, Any]]] = {}
+        image_paths: list[str] = []
+
+        for ref in refs:
+            try:
+                ch_int = int(ref.channel_id)
+                channel = self.get_channel(ch_int)
+                if channel is None:
+                    channel = await self.fetch_channel(ch_int)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException, ValueError) as exc:
+                blocks.append(f"--- 参照失敗: `{ref.raw}` ({type(exc).__name__}: {exc}) ---")
+                continue
+
+            if not hasattr(channel, "history"):
+                blocks.append(f"--- 参照対象はメッセージ履歴非対応: `{ref.raw}` ---")
+                continue
+
+            ch_label = _format_ref_header(channel)
+            try:
+                if ref.kind == "message":
+                    target_msg = await channel.fetch_message(int(ref.message_id))  # type: ignore[attr-defined]
+                    surrounding: list[discord.Message] = []
+                    try:
+                        async for item in channel.history(limit=5, around=target_msg):  # type: ignore[attr-defined]
+                            surrounding.append(item)
+                    except discord.HTTPException:
+                        surrounding = [target_msg]
+                    if all(m.id != target_msg.id for m in surrounding):
+                        surrounding.append(target_msg)
+                    surrounding.sort(key=lambda m: m.id)
+
+                    dl_map = await _download_message_attachments(surrounding)
+                    for mid, items in dl_map.items():
+                        downloaded_all.setdefault(mid, items)
+
+                    # Prioritize target message images first
+                    ordered_for_img = [target_msg] + [
+                        m for m in reversed(surrounding) if m.id != target_msg.id
+                    ]
+                    for m in ordered_for_img:
+                        for item in dl_map.get(m.id, []):
+                            p = str(item.get("path") or "")
+                            if item.get("is_image") and p and p not in image_paths:
+                                image_paths.append(p)
+
+                    lines = [f"--- 参照メッセージ: {ch_label} (ch:{ref.channel_id}, target:{ref.message_id}) ---"]
+                    for m in surrounding:
+                        if m.content.lstrip().startswith("⏳"):
+                            continue
+                        mark = ">>> [指定メッセージ] " if m.id == target_msg.id else ""
+                        role = "[BOT]" if m.author.bot else "[USER]"
+                        body = extract_message_body(m) or "(本文なし/添付・埋め込みのみ)"
+                        lines.append(f"{mark}- {role} {m.author.display_name} (msg_id={m.id}): {body}")
+                        for att in dl_map.get(m.id, []):
+                            kind = "画像" if att.get("is_image") else "ファイル"
+                            lines.append(
+                                f"  [添付({kind}): {att['filename']} -> ローカル保存済み: {att['path']}]"
+                            )
+                    blocks.append(_truncate_block("\n".join(lines)))
+                else:
+                    recent: list[discord.Message] = []
+                    async for item in channel.history(limit=8):  # type: ignore[attr-defined]
+                        recent.append(item)
+                    recent.reverse()
+
+                    # Include thread starter message if available and not already present
+                    if isinstance(channel, discord.Thread):
+                        starter = channel.starter_message
+                        if starter is None and channel.parent is not None:
+                            try:
+                                starter = await channel.parent.fetch_message(channel.id)
+                            except discord.HTTPException:
+                                starter = None
+                        if starter is not None and all(m.id != starter.id for m in recent):
+                            recent.insert(0, starter)
+
+                    dl_map = await _download_message_attachments(recent)
+                    for mid, items in dl_map.items():
+                        downloaded_all.setdefault(mid, items)
+
+                    for m in reversed(recent):
+                        for item in dl_map.get(m.id, []):
+                            p = str(item.get("path") or "")
+                            if item.get("is_image") and p and p not in image_paths:
+                                image_paths.append(p)
+
+                    lines = [f"--- 参照チャンネル/スレッド: {ch_label} (ch:{ref.channel_id}, {len(recent)}件) ---"]
+                    for m in recent:
+                        if m.content.lstrip().startswith("⏳"):
+                            continue
+                        role = "[BOT]" if m.author.bot else "[USER]"
+                        body = extract_message_body(m) or "(本文なし/添付・埋め込みのみ)"
+                        lines.append(f"- {role} {m.author.display_name} (msg_id={m.id}): {body}")
+                        for att in dl_map.get(m.id, []):
+                            kind = "画像" if att.get("is_image") else "ファイル"
+                            lines.append(
+                                f"  [添付({kind}): {att['filename']} -> ローカル保存済み: {att['path']}]"
+                            )
+                    blocks.append(_truncate_block("\n".join(lines)))
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
+                blocks.append(f"--- 参照取得失敗: `{ref.raw}` ({type(exc).__name__}: {exc}) ---")
+
+        if not blocks:
+            return "", downloaded_all, image_paths
+        header = "\n【リンク・参照された過去履歴（自動取得）】\n"
+        return header + "\n\n".join(blocks) + "\n", downloaded_all, image_paths
+
+    async def _run_agent_turn(
+        self,
+        *,
+        trigger_message: discord.Message,
+        context_msgs: list[discord.Message],
+        downloaded_map: dict[int, list[dict[str, Any]]],
+        image_paths: list[str],
+        chain_depth: int,
+        workspace_match: WorkspaceMatch | None,
+        reference_block: str = "",
+        extra_directive: str = "",
+        max_chain_depth_override: int | None = None,
+        show_reactions: bool = True,
+    ) -> bool:
+        """Execute one AI backend turn for `trigger_message` and stream progress to Discord."""
+        ch_id, ch_name, cat_id, cat_name = extract_channel_context(trigger_message.channel)
         workspace_path = (
             workspace_match.rule.path
             if (workspace_match is not None and workspace_match.rule.exists)
@@ -1180,39 +1654,42 @@ class AntigravityDiscordBot(discord.Client):
         event_record = {
             "received_at": datetime.now(timezone.utc).isoformat(),
             "machine_label": self.settings.machine_label,
-            "guild_id": str(message.guild.id) if message.guild else None,
+            "guild_id": str(trigger_message.guild.id) if trigger_message.guild else None,
             "category_id": cat_id or None,
             "category_name": cat_name or None,
-            "channel_id": str(message.channel.id),
+            "channel_id": str(trigger_message.channel.id),
             "channel_name": ch_name,
             "workspace_path": str(workspace_match.rule.path) if workspace_match else None,
-            "message_id": str(message.id),
-            "author_id": str(message.author.id),
-            "author_name": message.author.display_name,
-            "author_is_bot": bool(message.author.bot),
+            "message_id": str(trigger_message.id),
+            "author_id": str(trigger_message.author.id),
+            "author_name": trigger_message.author.display_name,
+            "author_is_bot": bool(trigger_message.author.bot),
             "chain_depth": chain_depth,
-            "content": message.content,
-            "attachments": downloaded_map.get(message.id, []),
+            "content": trigger_message.content,
+            "attachments": downloaded_map.get(trigger_message.id, []),
         }
         _append_inbox_event(event_record)
 
-        try:
-            await message.add_reaction("👀")
-        except discord.HTTPException:
-            pass
+        if show_reactions:
+            try:
+                await trigger_message.add_reaction("👀")
+            except discord.HTTPException:
+                pass
 
         transcript = _format_transcript(context_msgs, downloaded_map)
         prompt = _build_agent_prompt(
             settings=self.settings,
-            message=message,
+            message=trigger_message,
             transcript=transcript,
             chain_depth=chain_depth,
             downloaded_map=downloaded_map,
             image_paths=image_paths,
             workspace_match=workspace_match,
+            reference_block=reference_block,
+            extra_directive=extra_directive,
+            max_chain_depth_override=max_chain_depth_override,
         )
-        channel_label = ch_name
-        title = f"Discord [{self.settings.machine_label}]: #{channel_label}"
+        title = f"Discord [{self.settings.machine_label}]: #{ch_name}"
 
         backend, cmd, stdin_bytes, ready, timeout_secs, bin_disp = resolve_backend_runner(
             self.settings,
@@ -1227,24 +1704,25 @@ class AntigravityDiscordBot(discord.Client):
                 "Backend '%s' not ready (%s); logged message %s to %s",
                 backend,
                 bin_disp,
-                message.id,
+                trigger_message.id,
                 DATA_DIR / "inbox.jsonl",
             )
-            try:
-                await message.add_reaction("📝")
-            except discord.HTTPException:
-                pass
-            return
+            if show_reactions:
+                try:
+                    await trigger_message.add_reaction("📝")
+                except discord.HTTPException:
+                    pass
+            return False
 
         indicator = DiscordTurnIndicator(
-            trigger_message=message,
+            trigger_message=trigger_message,
             agent_name=self.settings.agent_name,
             machine_label=self.settings.machine_label,
             show_thinking_stream=self.settings.show_thinking_stream,
             temp_msg_ids=self._temp_status_msg_ids,
         )
         reply_event = asyncio.Event()
-        waiters = self._channel_reply_waiters.setdefault(message.channel.id, set())
+        waiters = self._channel_reply_waiters.setdefault(trigger_message.channel.id, set())
         waiters.add(reply_event)
 
         async def _watch_reply_and_cleanup() -> None:
@@ -1252,6 +1730,7 @@ class AntigravityDiscordBot(discord.Client):
             await indicator.finish()
 
         reply_watcher = asyncio.create_task(_watch_reply_and_cleanup())
+        succeeded = False
 
         try:
             await indicator.start()
@@ -1272,14 +1751,15 @@ class AntigravityDiscordBot(discord.Client):
                         proc.returncode,
                         stderr.decode("utf-8", errors="replace").strip(),
                     )
-                    try:
-                        await message.add_reaction("📝")
-                    except discord.HTTPException:
-                        pass
-                    return
+                    if show_reactions:
+                        try:
+                            await trigger_message.add_reaction("📝")
+                        except discord.HTTPException:
+                            pass
+                    return False
 
                 out_text = stdout.decode("utf-8", errors="replace").strip()
-                logger.info("Dispatched message %s via antigravity (%s)", message.id, out_text)
+                logger.info("Dispatched message %s via antigravity (%s)", trigger_message.id, out_text)
                 conv_id = extract_uuid(out_text)
                 deadline = time.monotonic() + timeout_secs
                 saw_running = False
@@ -1288,7 +1768,7 @@ class AntigravityDiscordBot(discord.Client):
                 while time.monotonic() < deadline and not reply_event.is_set():
                     if conv_id is None:
                         conv_id = find_conversation_id_for_message(
-                            str(message.id), enqueue_ts
+                            str(trigger_message.id), enqueue_ts
                         )
                     if conv_id:
                         step = read_antigravity_latest_step(conv_id)
@@ -1314,6 +1794,7 @@ class AntigravityDiscordBot(discord.Client):
                         break
                     except asyncio.TimeoutError:
                         continue
+                succeeded = reply_event.is_set()
             else:
                 run_cwd = (
                     str(workspace_path)
@@ -1386,31 +1867,264 @@ class AntigravityDiscordBot(discord.Client):
                         proc.returncode,
                         stderr_text,
                     )
-                    try:
-                        await message.add_reaction("📝")
-                    except discord.HTTPException:
-                        pass
+                    if show_reactions:
+                        try:
+                            await trigger_message.add_reaction("📝")
+                        except discord.HTTPException:
+                            pass
                 else:
                     summary = lines[-1][:200] if lines else ""
                     logger.info(
                         "Dispatched message %s via %s (%s)",
-                        message.id,
+                        trigger_message.id,
                         backend,
                         summary,
                     )
+                    succeeded = True
         except Exception as exc:
             logger.exception("Failed to invoke agentapi: %s", exc)
-            try:
-                await message.add_reaction("📝")
-            except discord.HTTPException:
-                pass
+            if show_reactions:
+                try:
+                    await trigger_message.add_reaction("📝")
+                except discord.HTTPException:
+                    pass
         finally:
             waiters.discard(reply_event)
             if not waiters:
-                self._channel_reply_waiters.pop(message.channel.id, None)
+                self._channel_reply_waiters.pop(trigger_message.channel.id, None)
             if not reply_watcher.done():
                 reply_watcher.cancel()
             await indicator.finish()
+
+        return succeeded
+
+    async def _run_debate(
+        self,
+        *,
+        target_channel: Any,
+        requester: discord.User | discord.Member,
+        topic: str,
+        peers: list[tuple[int, str]],
+        num_rounds: int,
+        reference: str,
+        synthesize: bool,
+    ) -> None:
+        """Orchestrate independent Round 1 ideation, cross-critique rounds, and final synthesis."""
+        debate = ActiveDebate(
+            channel_id=target_channel.id,
+            topic=topic,
+            num_rounds=num_rounds,
+            target_peer_ids={pid for pid, _ in peers},
+        )
+        self._active_debates[target_channel.id] = debate
+        peer_mentions = " ".join(f"<@{pid}>" for pid, _ in peers)
+        peer_names = ", ".join(name for _, name in peers)
+        effective_max = max(self.settings.max_bot_chain_depth, 6)
+        wait_timeout = float(self.settings.agent_timeout_seconds)
+
+        ch_id, ch_name, cat_id, cat_name = extract_channel_context(target_channel)
+        ws_cfg = load_workspace_config(self.settings.workspace_map_path)
+        workspace_match = resolve_workspace(
+            ws_cfg,
+            channel_id=ch_id,
+            channel_name=ch_name,
+            category_id=cat_id,
+            category_name=cat_name,
+        )
+
+        try:
+            ref_source = f"{topic}\n{reference}".strip()
+            reference_block, ref_downloaded_map, ref_image_paths = (
+                await self._fetch_referenced_context(
+                    ref_source,
+                    exclude_channel_id=str(target_channel.id),
+                )
+            )
+            ref_note = f"\n**補足・参照:** {reference}" if reference else ""
+
+            # Snapshot pre-Round-1 context so self Round 1 has zero anchoring bias
+            pre_round1_msgs: list[discord.Message] = []
+            try:
+                async for item in target_channel.history(limit=8):
+                    pre_round1_msgs.append(item)
+                pre_round1_msgs.reverse()
+            except discord.HTTPException:
+                pre_round1_msgs = []
+
+            for r in range(1, num_rounds + 1):
+                debate.current_round = r
+                debate.round_replies[r] = set()
+                debate.round_events[r] = asyncio.Event()
+
+                if r == 1:
+                    kickoff_text = (
+                        f"[DEBATE_ROUND:1/{num_rounds}] {peer_mentions}\n"
+                        f"**議題:** {topic}{ref_note}\n\n"
+                        f"**Round 1（独立アイデア提案）**\n"
+                        f"{self.settings.agent_name} と {peer_names} の各自が、**他AIの意見を待たず独立に**アイデア・方針を提案してください。\n"
+                        "※ このラウンドでは他Botを `@メンション` しないでください。"
+                    )
+                    own_directive = (
+                        f"あなたは /debate の進行役兼参加者「{self.settings.agent_name}」です。"
+                        "今は Round 1（独立アイデア提案）です。他のAIの意見を待たず、あなた自身の独立した視点から提案してください。"
+                        "※ このラウンドでは他Botを @メンション しないでください。"
+                    )
+                else:
+                    kickoff_text = (
+                        f"[DEBATE_ROUND:{r}/{num_rounds}] {peer_mentions}\n"
+                        f"**Round {r}（相互批評・差分評価・統合改善案）**\n"
+                        f"前ラウンドの各AIの提案（{self.settings.agent_name} / {peer_names}）を読み比べ、以下を簡潔に発信してください:\n"
+                        "1. 相手案の強み・評価できる点\n"
+                        "2. 自分の前ラウンド案との核心的な違い・トレードオフ\n"
+                        "3. 相手案・自分案それぞれの弱点・見落とし・リスク\n"
+                        "4. 両案を擦り合わせた統合・改善案\n"
+                        "※ このラウンドでは他Botを `@メンション` しないでください。"
+                    )
+                    own_directive = (
+                        f"あなたは /debate の進行役兼参加者「{self.settings.agent_name}」です。"
+                        f"今は Round {r}/{num_rounds}（相互批評・差分評価・統合改善案）です。"
+                        "直近の会話ログにある他AIの前ラウンド提案と自分自身の前ラウンド提案を比較し、"
+                        "(1)相手案の強み (2)自分案との核心的な違い・トレードオフ (3)弱点・見落とし・リスク "
+                        "(4)両案を擦り合わせた統合・改善案 を発信してください。"
+                        "※ このラウンドでは他Botを @メンション しないでください。"
+                    )
+
+                kickoff_msg = await target_channel.send(
+                    kickoff_text,
+                    allowed_mentions=discord.AllowedMentions(users=True, everyone=False, roles=False),
+                )
+                debate.orchestrator_msg_ids.add(kickoff_msg.id)
+                self._orchestrator_msg_ids.add(kickoff_msg.id)
+
+                if r == 1:
+                    context_msgs = list(pre_round1_msgs) + [kickoff_msg]
+                else:
+                    context_msgs = []
+                    hist_limit = max(12, (len(peers) + 1) * r * 2 + 4)
+                    try:
+                        async for item in target_channel.history(limit=hist_limit):
+                            context_msgs.append(item)
+                        context_msgs.reverse()
+                    except discord.HTTPException:
+                        context_msgs = [kickoff_msg]
+                    if all(m.id != kickoff_msg.id for m in context_msgs):
+                        context_msgs.append(kickoff_msg)
+
+                dl_map = await _download_message_attachments(context_msgs)
+                for mid, items in ref_downloaded_map.items():
+                    dl_map.setdefault(mid, items)
+                img_paths = select_prompt_images(
+                    kickoff_msg,
+                    None,
+                    context_msgs,
+                    dl_map,
+                    extra_image_paths=ref_image_paths,
+                )
+
+                async def _wait_for_peers(round_num: int) -> bool:
+                    try:
+                        await asyncio.wait_for(
+                            debate.round_events[round_num].wait(),
+                            timeout=wait_timeout,
+                        )
+                        return True
+                    except asyncio.TimeoutError:
+                        return False
+
+                own_task = asyncio.create_task(
+                    self._run_agent_turn(
+                        trigger_message=kickoff_msg,
+                        context_msgs=context_msgs,
+                        downloaded_map=dl_map,
+                        image_paths=img_paths,
+                        chain_depth=r,
+                        workspace_match=workspace_match,
+                        reference_block=reference_block,
+                        extra_directive=own_directive,
+                        max_chain_depth_override=effective_max,
+                        show_reactions=False,
+                    )
+                )
+                peer_task = asyncio.create_task(_wait_for_peers(r))
+                results = await asyncio.gather(own_task, peer_task, return_exceptions=True)
+                peer_ok = results[1] is True
+
+                if not peer_ok:
+                    missing = [
+                        name
+                        for pid, name in peers
+                        if pid not in debate.round_replies.get(r, set())
+                    ]
+                    if missing:
+                        warn_msg = await target_channel.send(
+                            f"⚠️ **[/debate]** Round {r} で応答がタイムアウトした参加者: {', '.join(missing)} "
+                            "（取得できた意見で次へ進みます）",
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        )
+                        debate.orchestrator_msg_ids.add(warn_msg.id)
+                        self._orchestrator_msg_ids.add(warn_msg.id)
+
+            if synthesize:
+                notice_msg = await target_channel.send(
+                    f"🧩 **[/debate]** 全 {num_rounds} ラウンドが完了しました。合意点・論点・次アクションをまとめています...",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                debate.orchestrator_msg_ids.add(notice_msg.id)
+                self._orchestrator_msg_ids.add(notice_msg.id)
+
+                synth_msgs: list[discord.Message] = []
+                synth_limit = max(16, (len(peers) + 1) * num_rounds * 2 + 6)
+                try:
+                    async for item in target_channel.history(limit=synth_limit):
+                        synth_msgs.append(item)
+                    synth_msgs.reverse()
+                except discord.HTTPException:
+                    synth_msgs = [notice_msg]
+
+                dl_map = await _download_message_attachments(synth_msgs)
+                for mid, items in ref_downloaded_map.items():
+                    dl_map.setdefault(mid, items)
+                img_paths = select_prompt_images(
+                    notice_msg,
+                    None,
+                    synth_msgs,
+                    dl_map,
+                    extra_image_paths=ref_image_paths,
+                )
+                synth_directive = (
+                    f"あなたは /debate の進行役「{self.settings.agent_name}」です。"
+                    f"依頼者（{requester.display_name}）に向けて、全 {num_rounds} ラウンドの議論を以下の3セクションで簡潔にまとめてください:\n"
+                    "## 🤝 合意・統合された結論\n"
+                    "## ⚖️ 意見が割れた論点・トレードオフ（人間の判断待ち）\n"
+                    "## 🚀 次の具体的なアクション\n"
+                    "※ 会話を収束させるため、他Botを @メンション しないでください。"
+                )
+                await self._run_agent_turn(
+                    trigger_message=notice_msg,
+                    context_msgs=synth_msgs,
+                    downloaded_map=dl_map,
+                    image_paths=img_paths,
+                    chain_depth=num_rounds + 1,
+                    workspace_match=workspace_match,
+                    reference_block=reference_block,
+                    extra_directive=synth_directive,
+                    max_chain_depth_override=effective_max,
+                    show_reactions=False,
+                )
+        except Exception as exc:
+            logger.exception("Error during /debate orchestration: %s", exc)
+            try:
+                err_msg = await target_channel.send(
+                    f"⚠️ **[/debate]** 議論オーケストレーション中にエラーが発生しました: `{type(exc).__name__}: {exc}`",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                self._orchestrator_msg_ids.add(err_msg.id)
+            except discord.HTTPException:
+                pass
+        finally:
+            self._active_debates.pop(target_channel.id, None)
+            for mid in debate.orchestrator_msg_ids:
+                self._orchestrator_msg_ids.discard(mid)
 
 
 async def _run_session(settings: HubSettings, *, is_sidecar: bool, started_at: float) -> str:

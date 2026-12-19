@@ -170,16 +170,23 @@ async def discord_list_workspaces() -> str:
 
 
 @mcp.tool()
-async def discord_read_messages(channel_id: str, limit: int = 20) -> str:
-    """指定したチャンネルまたはスレッドの最新メッセージを取得する（古い順に表示）。"""
+async def discord_read_messages(
+    channel_id: str, limit: int = 20, around_message_id: str = ""
+) -> str:
+    """指定したチャンネルまたはスレッドの最新メッセージ（またはaround_message_id周辺）を取得する（古い順に表示）。"""
 
     async def _impl(client: DiscordRestClient) -> str:
-        res = await client.read_messages(channel_id=channel_id, limit=limit)
+        res = await client.read_messages(
+            channel_id=channel_id,
+            limit=limit,
+            around_message_id=around_message_id,
+        )
         msgs = res["messages"]
         if not msgs:
             return f"チャンネル {channel_id} にはメッセージがありません。"
 
-        lines = [f"=== チャンネル {channel_id} のメッセージ ({len(msgs)}件) ==="]
+        scope_note = f" (around:{around_message_id})" if around_message_id.strip() else ""
+        lines = [f"=== チャンネル {channel_id}{scope_note} のメッセージ ({len(msgs)}件) ==="]
         if res["possible_missing_message_content_intent"]:
             lines.append(
                 "⚠️ 注意: 他ユーザーのメッセージ本文が空で取得されています。"
@@ -201,6 +208,56 @@ async def discord_read_messages(channel_id: str, limit: int = 20) -> str:
                 )
                 lines.append(
                     f"  添付: {atts}  ※取得するには discord_download_attachments(channel_id=\"{channel_id}\", message_id=\"{msg['id']}\")"
+                )
+            if msg["reactions"]:
+                reacts = " ".join(f"{r['emoji']}x{r['count']}" for r in msg["reactions"])
+                lines.append(f"  リアクション: {reacts}")
+
+        return "\n".join(lines)
+
+    return await _run_guarded(_impl)
+
+
+@mcp.tool()
+async def discord_read_url(url: str, around: int = 3, limit: int = 12) -> str:
+    """DiscordのメッセージURLまたはチャンネル/スレッドURLから対象メッセージと前後文脈を取得する。"""
+
+    async def _impl(client: DiscordRestClient) -> str:
+        res = await client.read_by_url(url=url, around=around, limit=limit)
+        ch_id = res["channel_id"]
+        ch_label = f"#{res['channel_name']} (ch:{ch_id})" if res["channel_name"] else f"ch:{ch_id}"
+        target_id = res["target_message_id"]
+        msgs = res["messages"]
+        if not msgs:
+            return f"URL ({ch_label}) に対象メッセージが見つかりませんでした。"
+
+        if res["kind"] == "message":
+            lines = [f"=== メッセージURL参照: {ch_label} / target:{target_id} ({len(msgs)}件) ==="]
+        else:
+            lines = [f"=== チャンネル/スレッドURL参照: {ch_label} (最新{len(msgs)}件) ==="]
+
+        if res["possible_missing_message_content_intent"]:
+            lines.append(
+                "⚠️ 注意: 他ユーザーのメッセージ本文が空で取得されています。"
+                "Discord Developer Portal > Bot > MESSAGE CONTENT INTENT がONか確認してください。"
+            )
+
+        for msg in msgs:
+            marker = ">>> [指定メッセージ] " if (target_id and msg["id"] == target_id) else ""
+            role_tag = "[BOT]" if msg["is_bot"] else "[USER]"
+            reply_tag = f" (reply_to:{msg['reply_to_id']})" if msg["reply_to_id"] else ""
+            body = msg["content"] or "(本文なし / 埋め込みまたは添付のみ)"
+            lines.append(
+                f"{marker}[{msg['timestamp']}] {role_tag} {msg['author_name']} "
+                f"(id:{msg['id']}){reply_tag}:\n{body}"
+            )
+            if msg["attachments"]:
+                atts = ", ".join(
+                    f"{a['filename']} ({a.get('content_type') or 'file'}, {a.get('size', 0)}B)"
+                    for a in msg["attachments"]
+                )
+                lines.append(
+                    f"  添付: {atts}  ※取得するには discord_download_attachments(channel_id=\"{ch_id}\", message_id=\"{msg['id']}\")"
                 )
             if msg["reactions"]:
                 reacts = " ".join(f"{r['emoji']}x{r['count']}" for r in msg["reactions"])

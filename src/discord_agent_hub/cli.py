@@ -201,10 +201,32 @@ async def _run_cli(args: argparse.Namespace) -> int:
             return 0
 
         if args.command == "read":
-            res = await rest.read_messages(channel_id=args.channel, limit=args.limit)
+            res = await rest.read_messages(
+                channel_id=args.channel,
+                limit=args.limit,
+                around_message_id=args.around,
+            )
             for m in res["messages"]:
                 tag = "[BOT]" if m["is_bot"] else "[USER]"
                 print(f"[{m['timestamp']}] {tag} {m['author_name']} ({m['id']}): {m['content']}")
+            return 0
+
+        if args.command == "read-url":
+            res = await rest.read_by_url(
+                url=args.url, around=args.around, limit=args.limit
+            )
+            ch_label = f"#{res['channel_name']} ({res['channel_id']})" if res["channel_name"] else res["channel_id"]
+            print(f"Source: {res['kind']} {ch_label}")
+            target_id = res["target_message_id"]
+            for m in res["messages"]:
+                mark = ">>> " if (target_id and m["id"] == target_id) else "    "
+                tag = "[BOT]" if m["is_bot"] else "[USER]"
+                att_note = (
+                    f" [attachments: {', '.join(a['filename'] for a in m['attachments'])}]"
+                    if m["attachments"]
+                    else ""
+                )
+                print(f"{mark}[{m['timestamp']}] {tag} {m['author_name']} ({m['id']}): {m['content']}{att_note}")
             return 0
 
         if args.command == "send":
@@ -286,6 +308,14 @@ def main(argv: list[str] | None = None) -> None:
     p_read = sub.add_parser("read", help="Read messages from a channel")
     p_read.add_argument("--channel", required=True, help="Channel or Thread ID")
     p_read.add_argument("--limit", type=int, default=20)
+    p_read.add_argument("--around", default="", help="Optional message ID to center around")
+
+    p_read_url = sub.add_parser(
+        "read-url", help="Read a Discord message or channel/thread from its URL"
+    )
+    p_read_url.add_argument("--url", required=True, help="Discord message or channel URL")
+    p_read_url.add_argument("--around", type=int, default=3, help="Messages before/after target")
+    p_read_url.add_argument("--limit", type=int, default=12, help="Messages for channel/thread URL")
 
     p_send = sub.add_parser("send", help="Send a message to a channel")
     p_send.add_argument("--channel", required=True, help="Channel or Thread ID")
