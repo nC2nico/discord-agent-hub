@@ -99,6 +99,7 @@ class HubSettings:
     show_thinking_stream: bool
     agent_timeout_seconds: int
     workspace_map_path: str
+    admin_user_ids: set[str]
 
     @property
     def has_token(self) -> bool:
@@ -135,6 +136,7 @@ def load_settings() -> HubSettings:
     show_thinking_stream = _parse_bool(os.getenv("SHOW_THINKING_STREAM"), True)
     agent_timeout_seconds = max(30, _parse_int(os.getenv("AGENT_TIMEOUT_SECONDS"), 600))
     workspace_map_path = _clean_env_value(os.getenv("WORKSPACE_MAP_PATH"))
+    admin_user_ids = _parse_csv_set(os.getenv("ADMIN_USER_IDS"))
 
     return HubSettings(
         discord_bot_token=token,
@@ -151,4 +153,5 @@ def load_settings() -> HubSettings:
         show_thinking_stream=show_thinking_stream,
         agent_timeout_seconds=agent_timeout_seconds,
         workspace_map_path=workspace_map_path,
+        admin_user_ids=admin_user_ids,
     )

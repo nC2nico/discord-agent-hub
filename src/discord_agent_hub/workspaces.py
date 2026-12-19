@@ -24,6 +24,7 @@ class WorkspaceRule:
     path: Path
     raw_path: str
     description: str = ""
+    label: str = ""
     extra_dirs: tuple[Path, ...] = ()
     source_file: str = ""
 
@@ -72,6 +73,7 @@ def _parse_entry(raw: Any, source_file: str) -> WorkspaceRule | None:
         if not raw_path:
             return None
         desc = str(raw.get("description") or "").strip()
+        label = str(raw.get("label") or "").strip()
         raw_extras = raw.get("extra_dirs") or []
         extras: list[Path] = []
         if isinstance(raw_extras, list):
@@ -82,6 +84,7 @@ def _parse_entry(raw: Any, source_file: str) -> WorkspaceRule | None:
             path=_expand_path(raw_path),
             raw_path=raw_path,
             description=desc,
+            label=label,
             extra_dirs=tuple(extras),
             source_file=source_file,
         )
@@ -251,14 +254,15 @@ def upsert_workspace_mapping(
     key: str,
     folder_path: str,
     description: str = "",
+    label: str = "",
 ) -> Path:
     """Create or update a workspace mapping entry in target_path."""
     data = _read_raw_json(target_path)
-    entry: dict[str, Any] | str
+    entry: dict[str, Any] = {"path": folder_path.strip()}
     if description.strip():
-        entry = {"path": folder_path.strip(), "description": description.strip()}
-    else:
-        entry = {"path": folder_path.strip()}
+        entry["description"] = description.strip()
+    if label.strip():
+        entry["label"] = label.strip()
 
     if scope == "default":
         data["default"] = entry
@@ -333,14 +337,16 @@ def format_workspace_summary(
         for key, rule in config.categories.items():
             mark = "✅" if rule.exists else "⚠️ 未存在"
             desc = f" — {rule.description}" if rule.description else ""
-            lines.append(f"  - {key} -> {rule.path} ({mark}){desc}")
+            disp = f"{rule.label} (ID: {key})" if (rule.label and rule.label != key) else key
+            lines.append(f"  - {disp} -> {rule.path} ({mark}){desc}")
 
     if config.channels:
         lines.append("\n[チャンネル個別紐付け（カテゴリより優先）]")
         for key, rule in config.channels.items():
             mark = "✅" if rule.exists else "⚠️ 未存在"
             desc = f" — {rule.description}" if rule.description else ""
-            lines.append(f"  - {key} -> {rule.path} ({mark}){desc}")
+            disp = f"{rule.label} (ID: {key})" if (rule.label and rule.label != key) else key
+            lines.append(f"  - {disp} -> {rule.path} ({mark}){desc}")
 
     if config.default is not None:
         mark = "✅" if config.default.exists else "⚠️ 未存在"

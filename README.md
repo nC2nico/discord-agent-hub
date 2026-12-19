@@ -76,18 +76,23 @@ uv run verify-discord
 
 PC ごとに `~/.discord-agent-hub/workspaces.json`（Windows: `%USERPROFILE%\.discord-agent-hub\workspaces.json`）に定義すると、その PC 上の全 Bot（Antigravity / Codex / Claude 等）へ**再起動不要で即反映**されます。
 
+Discord のスラッシュコマンド（PC側操作不要）または CLI から設定できます：
+
+- **Discord 上（おすすめ・スラッシュコマンド）**
+  - `/workspace set path:~/Desktop/Research` — いま居るカテゴリ（または `category` / `channel` 引数で選んだ対象）をフォルダに紐付け（再起動不要・PC内全Bot共有）
+  - `/workspace here` — いま居るチャンネルの紐付け先を確認
+  - `/workspace list` — この PC で有効な紐付け一覧を表示
+  - `/workspace remove` — 紐付けを削除
+  - *(同じ Bot を複数 PC で同時起動している場合は、`machine: MacBook` / `machine: Windows-Desktop` 引数で対象 PC を指定できます)*
+
 ```bash
-# カテゴリ丸ごとをプロジェクトフォルダへ紐付け（フォーラム内のスレッドにも自動継承）
+# CLI から設定する場合
 uv run discord-cli workspace set --category "研究" --path "~/Desktop/Research"
-
-# 特定チャンネルだけ別フォルダへ向ける（カテゴリより優先）
 uv run discord-cli workspace set --channel "web-app" --path "~/Projects/web-app"
-
-# 現在のPCで有効な紐付け一覧を確認
 uv run discord-cli workspace list
 ```
 
-Discord の各チャンネルで `!workspace` と送ると、そのチャンネルがどのフォルダに紐付いているかを即座に確認できます（ひな形は [workspaces.example.json](workspaces.example.json)）。
+Discord の各チャンネルで `!workspace` または `/workspace here` と送ると、そのチャンネルがどのフォルダに紐付いているかを即座に確認できます（ひな形は [workspaces.example.json](workspaces.example.json)）。
 
 ## License
 

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import discord
+from discord import app_commands
 import httpx
 
 from .client import (
@@ -42,9 +43,13 @@ from .streaming import (
     read_antigravity_latest_step,
 )
 from .workspaces import (
+    USER_WORKSPACES_PATH,
     WorkspaceMatch,
+    format_workspace_summary,
     load_workspace_config,
+    remove_workspace_mapping,
     resolve_workspace,
+    upsert_workspace_mapping,
 )
 
 logging.basicConfig(
@@ -577,6 +582,289 @@ def _build_agent_prompt(
     )
 
 
+def _is_workspace_admin(
+    interaction: discord.Interaction, settings: HubSettings
+) -> bool:
+    if settings.admin_user_ids:
+        return str(interaction.user.id) in settings.admin_user_ids
+    if isinstance(interaction.user, discord.Member):
+        perms = interaction.user.guild_permissions
+        return bool(perms.manage_guild or perms.administrator)
+    return True
+
+
+def _matches_machine_arg(machine: str, settings: HubSettings) -> bool:
+    cleaned = machine.strip().lower()
+    if not cleaned:
+        return True
+    return cleaned in settings.machine_aliases
+
+
+def _build_workspace_command_group(bot: AntigravityDiscordBot) -> app_commands.Group:
+    group = app_commands.Group(
+        name="workspace",
+        description="このPCのプロジェクトフォルダ紐付けを管理（再起動不要・PC内全Bot共有）",
+    )
+
+    @group.command(
+        name="here",
+        description="このチャンネルの紐付け先プロジェクトフォルダを表示",
+    )
+    @app_commands.describe(machine="対象PCフィルタ（例: MacBook / Windows-Desktop）")
+    async def ws_here(
+        interaction: discord.Interaction,
+        machine: str = "",
+    ) -> None:
+        settings = load_settings()
+        if not _matches_machine_arg(machine, settings):
+            return
+        ch_id, ch_name, cat_id, cat_name = extract_channel_context(interaction.channel)
+        ws_cfg = load_workspace_config(settings.workspace_map_path)
+        ws_match = resolve_workspace(
+            ws_cfg,
+            channel_id=ch_id,
+            channel_name=ch_name,
+            category_id=cat_id,
+            category_name=cat_name,
+        )
+        if ws_match is not None:
+            mark = "存在 ✅" if ws_match.rule.exists else "未存在 ⚠️"
+            label_part = (
+                f"{ws_match.rule.label} ({ws_match.matched_key})"
+                if ws_match.rule.label and ws_match.rule.label != ws_match.matched_key
+                else ws_match.matched_key
+            )
+            desc_line = (
+                f"\n- 概要: {ws_match.rule.description}"
+                if ws_match.rule.description
+                else ""
+            )
+            await interaction.response.send_message(
+                f"📁 **[{settings.agent_name} @ {settings.machine_label}]**\n"
+                f"- 紐付け先: `{ws_match.rule.path}` ({mark})\n"
+                f"- マッチ条件: `{ws_match.matched_by}: {label_part}`{desc_line}\n"
+                f"- 設定ファイル: `{ws_match.rule.source_file}`",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                f"📁 **[{settings.agent_name} @ {settings.machine_label}]**\n"
+                f"このチャンネル（カテゴリ: `{cat_name or 'なし'}`）にはまだ紐付けがありません。\n"
+                f"`/workspace set path:<フォルダパス>` でこの場から設定できます。",
+                ephemeral=True,
+            )
+
+    @group.command(
+        name="list",
+        description="このPCで有効な紐付けルール一覧を表示",
+    )
+    @app_commands.describe(machine="対象PCフィルタ（例: MacBook / Windows-Desktop）")
+    async def ws_list(
+        interaction: discord.Interaction,
+        machine: str = "",
+    ) -> None:
+        settings = load_settings()
+        if not _matches_machine_arg(machine, settings):
+            return
+        ws_cfg = load_workspace_config(settings.workspace_map_path)
+        summary = format_workspace_summary(ws_cfg, machine_label=settings.machine_label)
+        if len(summary) > 1900:
+            summary = summary[:1890] + "\n..."
+        await interaction.response.send_message(summary, ephemeral=True)
+
+    @group.command(
+        name="set",
+        description="カテゴリ・チャンネル・デフォルトにローカルプロジェクトフォルダを紐付け",
+    )
+    @app_commands.describe(
+        path="このPC上のプロジェクトフォルダ（例: ~/Desktop/Research や D:\\Research）",
+        scope="紐付け対象の範囲（既定: このカテゴリ）",
+        category="特定のカテゴリを選ぶ場合（未指定ならこのチャンネルのカテゴリ）",
+        channel="特定のチャンネルだけ紐付ける場合（カテゴリより優先）",
+        description="プロジェクトの簡単なメモ（任意）",
+        machine="対象PCフィルタ（例: MacBook / Windows-Desktop）",
+    )
+    @app_commands.choices(
+        scope=[
+            app_commands.Choice(name="このカテゴリ（既定）", value="category"),
+            app_commands.Choice(name="このチャンネルのみ", value="channel"),
+            app_commands.Choice(name="デフォルト（未紐付け時）", value="default"),
+        ]
+    )
+    async def ws_set(
+        interaction: discord.Interaction,
+        path: str,
+        scope: app_commands.Choice[str] | None = None,
+        category: discord.CategoryChannel | None = None,
+        channel: discord.TextChannel | discord.ForumChannel | None = None,
+        description: str = "",
+        machine: str = "",
+    ) -> None:
+        settings = load_settings()
+        if not _matches_machine_arg(machine, settings):
+            return
+        if not _is_workspace_admin(interaction, settings):
+            await interaction.response.send_message(
+                "⛔ この操作にはサーバー管理権限（または `ADMIN_USER_IDS` 登録）が必要です。",
+                ephemeral=True,
+            )
+            return
+
+        scope_val = scope.value if scope is not None else "category"
+        cur_ch_id, cur_ch_name, cur_cat_id, cur_cat_name = extract_channel_context(
+            interaction.channel
+        )
+
+        if channel is not None or scope_val == "channel":
+            if channel is not None:
+                target_scope = "channel"
+                target_key = str(channel.id)
+                target_label = f"#{channel.name}"
+            elif cur_ch_id:
+                target_scope = "channel"
+                target_key = cur_ch_id
+                target_label = f"#{cur_ch_name}"
+            else:
+                await interaction.response.send_message(
+                    "⚠️ チャンネルを特定できませんでした。`channel` を指定してください。",
+                    ephemeral=True,
+                )
+                return
+        elif scope_val == "default":
+            target_scope = "default"
+            target_key = "*"
+            target_label = "デフォルト"
+        else:
+            if category is not None:
+                target_scope = "category"
+                target_key = str(category.id)
+                target_label = category.name
+            elif cur_cat_id:
+                target_scope = "category"
+                target_key = cur_cat_id
+                target_label = cur_cat_name
+            else:
+                await interaction.response.send_message(
+                    "⚠️ このチャンネルはカテゴリに属していません。`category` 引数でカテゴリを選ぶか、`scope: このチャンネルのみ` を指定してください。",
+                    ephemeral=True,
+                )
+                return
+
+        saved_path = upsert_workspace_mapping(
+            USER_WORKSPACES_PATH,
+            scope=target_scope,  # type: ignore[arg-type]
+            key=target_key,
+            folder_path=path,
+            description=description,
+            label=target_label,
+        )
+        ws_cfg = load_workspace_config(settings.workspace_map_path)
+        if target_scope == "default":
+            rule = ws_cfg.default
+        elif target_scope == "category":
+            rule = ws_cfg.categories.get(target_key)
+        else:
+            rule = ws_cfg.channels.get(target_key)
+
+        resolved_str = str(rule.path) if rule else path
+        exists_str = (
+            "存在確認済み ✅"
+            if (rule and rule.exists)
+            else "⚠️ このPC上に見つかりません（パス表記を確認してください）"
+        )
+        await interaction.response.send_message(
+            f"✅ **[{settings.agent_name} @ {settings.machine_label}]** 紐付けを保存しました！\n"
+            f"- 対象: `{target_scope}` / **{target_label}** (key: `{target_key}`)\n"
+            f"- フォルダ: `{resolved_str}` ({exists_str})\n"
+            f"- 保存先: `{saved_path}`\n"
+            "※ 再起動不要で、このPC上の全Botに即反映されます。"
+        )
+
+    @group.command(
+        name="remove",
+        description="このPCの紐付けルールを削除",
+    )
+    @app_commands.describe(
+        scope="削除対象の範囲（既定: このカテゴリ）",
+        category="削除するカテゴリ（未指定ならこのチャンネルのカテゴリ）",
+        channel="削除するチャンネル",
+        key="名前またはIDを直接指定して削除（任意）",
+        machine="対象PCフィルタ（例: MacBook / Windows-Desktop）",
+    )
+    @app_commands.choices(
+        scope=[
+            app_commands.Choice(name="このカテゴリ（既定）", value="category"),
+            app_commands.Choice(name="このチャンネルのみ", value="channel"),
+            app_commands.Choice(name="デフォルト（未紐付け時）", value="default"),
+        ]
+    )
+    async def ws_remove(
+        interaction: discord.Interaction,
+        scope: app_commands.Choice[str] | None = None,
+        category: discord.CategoryChannel | None = None,
+        channel: discord.TextChannel | discord.ForumChannel | None = None,
+        key: str = "",
+        machine: str = "",
+    ) -> None:
+        settings = load_settings()
+        if not _matches_machine_arg(machine, settings):
+            return
+        if not _is_workspace_admin(interaction, settings):
+            await interaction.response.send_message(
+                "⛔ この操作にはサーバー管理権限（または `ADMIN_USER_IDS` 登録）が必要です。",
+                ephemeral=True,
+            )
+            return
+
+        scope_val = scope.value if scope is not None else "category"
+        cur_ch_id, cur_ch_name, cur_cat_id, cur_cat_name = extract_channel_context(
+            interaction.channel
+        )
+        candidates: list[str] = []
+
+        if key.strip():
+            target_scope = scope_val
+            candidates.append(key.strip())
+        elif channel is not None or scope_val == "channel":
+            target_scope = "channel"
+            if channel is not None:
+                candidates.extend([str(channel.id), channel.name, f"#{channel.name}"])
+            elif cur_ch_id:
+                candidates.extend([cur_ch_id, cur_ch_name, f"#{cur_ch_name}"])
+        elif scope_val == "default":
+            target_scope = "default"
+            candidates.append("*")
+        else:
+            target_scope = "category"
+            if category is not None:
+                candidates.extend([str(category.id), category.name])
+            elif cur_cat_id:
+                candidates.extend([cur_cat_id, cur_cat_name])
+
+        removed_keys: list[str] = []
+        for cand in candidates:
+            if remove_workspace_mapping(
+                USER_WORKSPACES_PATH,
+                scope=target_scope,  # type: ignore[arg-type]
+                key=cand,
+            ):
+                removed_keys.append(cand)
+
+        if removed_keys:
+            await interaction.response.send_message(
+                f"🗑️ **[{settings.agent_name} @ {settings.machine_label}]** "
+                f"紐付けを削除しました: `{target_scope}` / `{', '.join(removed_keys)}`"
+            )
+        else:
+            await interaction.response.send_message(
+                f"⚠️ 該当する紐付けが見つかりませんでした (`{target_scope}` / 候補: `{', '.join(candidates) or 'なし'}`)。\n"
+                "`/workspace list` で現在のキー名・IDを確認してください。",
+                ephemeral=True,
+            )
+
+    return group
+
+
 class AntigravityDiscordBot(discord.Client):
     """Discord Gateway client that forwards mentions to Antigravity via agentapi."""
 
@@ -600,6 +888,8 @@ class AntigravityDiscordBot(discord.Client):
         self.shutdown_reason: str = ""
         self._control_task: asyncio.Task[None] | None = None
         self._stop_requested = asyncio.Event()
+        self.tree = app_commands.CommandTree(self)
+        self._commands_synced = False
         self._temp_status_msg_ids: set[int] = set()
         self._channel_reply_waiters: dict[int, set[asyncio.Event]] = {}
 
@@ -609,6 +899,7 @@ class AntigravityDiscordBot(discord.Client):
         self._stop_requested.set()
 
     async def setup_hook(self) -> None:
+        self.tree.add_command(_build_workspace_command_group(self))
         self._control_task = asyncio.create_task(self._control_loop())
 
     async def close(self) -> None:
@@ -675,6 +966,26 @@ class AntigravityDiscordBot(discord.Client):
             self.settings.machine_label,
             ", ".join(guild_list) or "なし",
         )
+        if not self._commands_synced:
+            self._commands_synced = True
+            for guild in self.guilds:
+                try:
+                    self.tree.copy_global_to(guild=guild)
+                    synced = await self.tree.sync(guild=guild)
+                    logger.info(
+                        "Synced %d slash command(s) to guild %s (%s): %s",
+                        len(synced),
+                        guild.name,
+                        guild.id,
+                        ", ".join(c.name for c in synced),
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to sync slash commands to guild %s (%s): %s",
+                        guild.name,
+                        guild.id,
+                        exc,
+                    )
 
     async def on_message(self, message: discord.Message) -> None:
         if self.user is None:

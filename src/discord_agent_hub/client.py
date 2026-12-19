@@ -68,7 +68,7 @@ def build_invite_url(
     """Generate a Discord OAuth2 Bot invite URL with knowledge-base permissions."""
     return (
         f"https://discord.com/api/oauth2/authorize"
-        f"?client_id={application_id}&permissions={permissions}&scope=bot"
+        f"?client_id={application_id}&permissions={permissions}&scope=bot%20applications.commands"
     )
 
 

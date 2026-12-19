@@ -55,7 +55,11 @@
 Mac と Windows で別々の場所に研究用フォルダ・個人プロジェクトフォルダがあっても、PC ごとの共通設定ファイル `~/.discord-agent-hub/workspaces.json`（Windows: `%USERPROFILE%\.discord-agent-hub\workspaces.json`）に一度登録するだけで、その PC 上の全 Bot に **再起動不要で即反映** されます。
 
 - **優先順位**: チャンネル ID → チャンネル名 → カテゴリ ID（フォーラム／スレッドにも自動継承）→ カテゴリ名 → `default`
-- **登録コマンド例**:
+- **Discord スラッシュコマンドで設定（おすすめ・PC操作不要）**:
+  - `/workspace set path:~/Desktop/Research`（このカテゴリを紐付け）
+  - `/workspace set path:D:\Research machine:Windows-Desktop`（対象 PC を指定）
+  - `/workspace here`（このチャンネルの紐付け先確認） / `/workspace list`（一覧） / `/workspace remove`（削除）
+- **CLI から登録する例**:
   - MacBook: `uv run discord-cli workspace set --category "研究" --path "~/Desktop/Research"`
   - Windows: `uv run discord-cli workspace set --category "研究" --path "D:\Research"`
 - **動作**:
