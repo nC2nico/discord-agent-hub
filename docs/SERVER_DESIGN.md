@@ -47,3 +47,17 @@
   - Discord メンバー欄のステータス表示が **`🖥️ MacBook で稼働中`** / **`🖥️ Windows-Desktop で稼働中`** に変わるため、今どちらの PC の Antigravity が待機しているか Discord 上から一目で判別できます。
 - **同時オンライン運用したい場合**:
   - メッセージ内に `[mac]` または `[win]`（例: `@Antigravity [win] 最新の学習ログを確認して`）を付けると、指定したマシン側の Bot だけが反応し、もう片方は自動でスキップします。
+
+---
+
+## 3. Discord カテゴリ ↔ ローカルプロジェクトフォルダの自動紐付け（PC 別）
+
+Mac と Windows で別々の場所に研究用フォルダ・個人プロジェクトフォルダがあっても、PC ごとの共通設定ファイル `~/.discord-agent-hub/workspaces.json`（Windows: `%USERPROFILE%\.discord-agent-hub\workspaces.json`）に一度登録するだけで、その PC 上の全 Bot に **再起動不要で即反映** されます。
+
+- **優先順位**: チャンネル ID → チャンネル名 → カテゴリ ID（フォーラム／スレッドにも自動継承）→ カテゴリ名 → `default`
+- **登録コマンド例**:
+  - MacBook: `uv run discord-cli workspace set --category "研究" --path "~/Desktop/Research"`
+  - Windows: `uv run discord-cli workspace set --category "研究" --path "D:\Research"`
+- **動作**:
+  - 紐付けられたカテゴリ内のチャンネルでメンションすると、毎回フォルダを指定しなくてもそのフォルダを暗黙の作業ディレクトリとして扱います（Codex は `-C <path>`、Claude/Gemini/Custom は `cwd=<path>`、全バックエンドのプロンプトにも作業フォルダ情報を自動注入）。
+  - Discord 上で `!workspace` と送ると、そのチャンネルがどのフォルダに紐付いているか即確認できます。

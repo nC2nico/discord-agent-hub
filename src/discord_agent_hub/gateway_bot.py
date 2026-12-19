@@ -41,6 +41,11 @@ from .streaming import (
     parse_generic_line,
     read_antigravity_latest_step,
 )
+from .workspaces import (
+    WorkspaceMatch,
+    load_workspace_config,
+    resolve_workspace,
+)
 
 logging.basicConfig(
     stream=sys.stderr,
@@ -121,12 +126,27 @@ def is_agentapi_ready() -> tuple[str | None, bool]:
     return path, bool(path and has_ls)
 
 
+def extract_channel_context(channel: Any) -> tuple[str, str, str, str]:
+    """Return (channel_id, channel_name, category_id, category_name) including thread parents."""
+    ch_id = str(getattr(channel, "id", "") or "")
+    ch_name = str(getattr(channel, "name", "") or "DM")
+    cat = getattr(channel, "category", None)
+    if cat is None:
+        parent = getattr(channel, "parent", None)
+        cat = getattr(parent, "category", None) if parent is not None else None
+    cat_id = str(getattr(cat, "id", "") or "") if cat is not None else ""
+    cat_name = str(getattr(cat, "name", "") or "") if cat is not None else ""
+    return ch_id, ch_name, cat_id, cat_name
+
+
 def resolve_backend_runner(
     settings: HubSettings,
     *,
     title: str = "",
     prompt: str = "",
     image_paths: list[str] | None = None,
+    workspace_path: Path | None = None,
+    extra_dirs: tuple[Path, ...] = (),
 ) -> tuple[str, list[str] | None, bytes | None, bool, float, str]:
     """Resolve the configured AI CLI backend without using shell=True.
 
@@ -148,6 +168,12 @@ def resolve_backend_runner(
         bin_path = resolve_claude_bin()
         if not bin_path:
             return backend, None, None, False, timeout_secs, "未検出"
+        dir_flags: list[str] = []
+        if workspace_path is not None and workspace_path.is_dir():
+            dir_flags.extend(["--add-dir", str(PROJECT_ROOT)])
+            for extra in extra_dirs:
+                if extra.is_dir():
+                    dir_flags.extend(["--add-dir", str(extra)])
         cmd = [
             bin_path,
             "-p",
@@ -158,6 +184,7 @@ def resolve_backend_runner(
             "--include-partial-messages",
             "--allowedTools",
             "Bash,mcp__*",
+            *dir_flags,
         ]
         if sys.platform == "win32" and bin_path.lower().endswith((".bat", ".cmd")):
             cmd = ["cmd.exe", "/d", "/c", *cmd]
@@ -167,6 +194,12 @@ def resolve_backend_runner(
         bin_path = resolve_codex_bin()
         if not bin_path:
             return backend, None, None, False, timeout_secs, "未検出"
+        dir_flags = []
+        if workspace_path is not None and workspace_path.is_dir():
+            dir_flags.extend(["-C", str(workspace_path), "--add-dir", str(PROJECT_ROOT)])
+            for extra in extra_dirs:
+                if extra.is_dir():
+                    dir_flags.extend(["--add-dir", str(extra)])
         image_flags: list[str] = []
         for img_path in image_paths or []:
             image_flags.extend(["-i", img_path])
@@ -179,6 +212,7 @@ def resolve_backend_runner(
             "--skip-git-repo-check",
             "--sandbox",
             "workspace-write",
+            *dir_flags,
             *image_flags,
             "-",
         ]
@@ -465,11 +499,29 @@ def _build_agent_prompt(
     chain_depth: int,
     downloaded_map: dict[int, list[dict[str, Any]]] | None = None,
     image_paths: list[str] | None = None,
+    workspace_match: WorkspaceMatch | None = None,
 ) -> str:
-    channel_name = getattr(message.channel, "name", "DM")
+    _, channel_name, _, category_name = extract_channel_context(message.channel)
     sender_role = "[BOT]" if message.author.bot else "[USER]"
     sender_name = message.author.display_name
     guild_id = str(message.guild.id) if message.guild else "DM"
+
+    workspace_block = ""
+    if workspace_match is not None:
+        rule = workspace_match.rule
+        exists_note = (
+            "存在確認済み ✅"
+            if rule.exists
+            else "⚠️ このパスはこのPC上にまだ存在しません（必要ならユーザーへ確認してください）"
+        )
+        desc_line = f"\n- プロジェクト概要: {rule.description}" if rule.description else ""
+        workspace_block = (
+            "\n【紐付けられた作業プロジェクトフォルダ（暗黙の前提）】\n"
+            f"- 紐付けルール: `{workspace_match.matched_by}: {workspace_match.matched_key}`\n"
+            f"- 作業フォルダ（このPC上）: `{rule.path}` ({exists_note}){desc_line}\n"
+            "※ ユーザーが別フォルダを明示しない限り、このチャンネルでのファイル参照・編集・コマンド実行は"
+            "上記プロジェクトフォルダを対象とする前提で作業してください。\n"
+        )
 
     attachment_lines: list[str] = []
     for msg_id, items in (downloaded_map or {}).items():
@@ -493,16 +545,19 @@ def _build_agent_prompt(
             "上記のローカルパスをファイル閲覧ツール（`read_file` 等）で直接読み込んでください。\n"
         )
 
+    cat_display = category_name or "(カテゴリなし)"
     return (
         f"あなたは Discord サーバー上で稼働する AI エージェント「{settings.agent_name}」です。\n"
         "Discord 上であなた宛のメッセージ（メンションまたは監視チャンネル投稿）を受信しました。\n\n"
         "【受信メタデータ】\n"
         f"- 実行マシン: {settings.machine_label} ({platform.system()} / {platform.node()})\n"
         f"- サーバーID: {guild_id}\n"
+        f"- カテゴリ: {cat_display}\n"
         f"- チャンネル: #{channel_name} (channel_id: {message.channel.id})\n"
         f"- 送信者: {sender_role} {sender_name} (user_id: {message.author.id})\n"
         f"- トリガーメッセージID: {message.id}\n"
-        f"- 現在のBot連続応答深度: {chain_depth} / {settings.max_bot_chain_depth}\n\n"
+        f"- 現在のBot連続応答深度: {chain_depth} / {settings.max_bot_chain_depth}\n"
+        f"{workspace_block}\n"
         "【直近の会話ログ（古い順）】\n"
         f"{transcript}\n"
         f"{attachment_block}\n"
@@ -656,9 +711,55 @@ class AntigravityDiscordBot(discord.Client):
                 )
             return
 
+        if not message.author.bot and content_stripped == "!workspace":
+            ch_id, ch_name, cat_id, cat_name = extract_channel_context(message.channel)
+            ws_cfg = load_workspace_config(self.settings.workspace_map_path)
+            ws_match = resolve_workspace(
+                ws_cfg,
+                channel_id=ch_id,
+                channel_name=ch_name,
+                category_id=cat_id,
+                category_name=cat_name,
+            )
+            if ws_match is not None:
+                status_mark = "存在 ✅" if ws_match.rule.exists else "未存在 ⚠️"
+                desc_line = (
+                    f"\n- 概要: {ws_match.rule.description}"
+                    if ws_match.rule.description
+                    else ""
+                )
+                await message.reply(
+                    f"📁 **[{self.settings.agent_name} @ {self.settings.machine_label}]** "
+                    f"このチャンネルの紐付けフォルダ: `{ws_match.rule.path}` "
+                    f"(状態: {status_mark}, マッチ条件: `{ws_match.matched_by}: {ws_match.matched_key}`)"
+                    f"{desc_line}\n- 設定ファイル: `{ws_match.rule.source_file}`"
+                )
+            else:
+                await message.reply(
+                    f"📁 **[{self.settings.agent_name} @ {self.settings.machine_label}]** "
+                    f"このチャンネル（カテゴリ: `{cat_name or 'なし'}`）にはプロジェクトフォルダが未紐付けです。\n"
+                    f"紐付けるには PC 上で以下を実行してください（再起動不要）:\n"
+                    f'`discord-cli workspace set --category "{cat_name or "研究"}" --path "<フォルダパス>"`'
+                )
+            return
+
         if not message.author.bot and content_stripped == "!status":
             backend, _, _, backend_ready, _, bin_disp = resolve_backend_runner(
                 self.settings
+            )
+            ch_id, ch_name, cat_id, cat_name = extract_channel_context(message.channel)
+            ws_cfg = load_workspace_config(self.settings.workspace_map_path)
+            ws_match = resolve_workspace(
+                ws_cfg,
+                channel_id=ch_id,
+                channel_name=ch_name,
+                category_id=cat_id,
+                category_name=cat_name,
+            )
+            ws_line = (
+                f"`{ws_match.rule.path}` ({'✅' if ws_match.rule.exists else '⚠️ 未存在'})"
+                if ws_match is not None
+                else "未紐付け"
             )
             mode_str = (
                 f"Sidecar常駐 ({backend} 有効 ✅)"
@@ -674,6 +775,7 @@ class AntigravityDiscordBot(discord.Client):
                 f"- OS / ホスト: `{platform.system()} / {platform.node()}`\n"
                 f"- 稼働モード: {mode_str}\n"
                 f"- バックエンド実行ファイル: `{bin_disp}`\n"
+                f"- このチャンネルの紐付けフォルダ: {ws_line}\n"
                 f"- 参加サーバー数: {len(self.guilds)}\n"
                 f"- `ALLOW_BOT_MENTIONS`: `{self.settings.allow_bot_mentions}` / `MAX_BOT_CHAIN_DEPTH`: `{self.settings.max_bot_chain_depth}`"
             )
@@ -746,12 +848,33 @@ class AntigravityDiscordBot(discord.Client):
             message, ref_msg, history_msgs, downloaded_map
         )
 
+        ch_id, ch_name, cat_id, cat_name = extract_channel_context(message.channel)
+        ws_cfg = load_workspace_config(self.settings.workspace_map_path)
+        workspace_match = resolve_workspace(
+            ws_cfg,
+            channel_id=ch_id,
+            channel_name=ch_name,
+            category_id=cat_id,
+            category_name=cat_name,
+        )
+        workspace_path = (
+            workspace_match.rule.path
+            if (workspace_match is not None and workspace_match.rule.exists)
+            else None
+        )
+        extra_dirs = (
+            workspace_match.rule.extra_dirs if workspace_match is not None else ()
+        )
+
         event_record = {
             "received_at": datetime.now(timezone.utc).isoformat(),
             "machine_label": self.settings.machine_label,
             "guild_id": str(message.guild.id) if message.guild else None,
+            "category_id": cat_id or None,
+            "category_name": cat_name or None,
             "channel_id": str(message.channel.id),
-            "channel_name": getattr(message.channel, "name", "DM"),
+            "channel_name": ch_name,
+            "workspace_path": str(workspace_match.rule.path) if workspace_match else None,
             "message_id": str(message.id),
             "author_id": str(message.author.id),
             "author_name": message.author.display_name,
@@ -775,8 +898,9 @@ class AntigravityDiscordBot(discord.Client):
             chain_depth=chain_depth,
             downloaded_map=downloaded_map,
             image_paths=image_paths,
+            workspace_match=workspace_match,
         )
-        channel_label = getattr(message.channel, "name", "DM")
+        channel_label = ch_name
         title = f"Discord [{self.settings.machine_label}]: #{channel_label}"
 
         backend, cmd, stdin_bytes, ready, timeout_secs, bin_disp = resolve_backend_runner(
@@ -784,6 +908,8 @@ class AntigravityDiscordBot(discord.Client):
             title=title,
             prompt=prompt,
             image_paths=image_paths,
+            workspace_path=workspace_path,
+            extra_dirs=extra_dirs,
         )
         if not ready or not cmd:
             logger.info(
@@ -878,11 +1004,21 @@ class AntigravityDiscordBot(discord.Client):
                     except asyncio.TimeoutError:
                         continue
             else:
+                run_cwd = (
+                    str(workspace_path)
+                    if (workspace_path is not None and workspace_path.is_dir())
+                    else str(PROJECT_ROOT)
+                )
+                proc_env = os.environ.copy()
+                if workspace_match is not None:
+                    proc_env["DISCORD_WORKSPACE_PATH"] = str(workspace_match.rule.path)
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else None,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    cwd=run_cwd,
+                    env=proc_env,
                     limit=4 * 1024 * 1024,
                 )
                 if stdin_bytes is not None and proc.stdin is not None:

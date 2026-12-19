@@ -114,6 +114,13 @@ uv run verify-discord
 - **Windows**: `bot-start.bat` / `bot-stop.bat` / `bot-status.bat`
 - *(別 PC と同じ Bot トークンを共有している場合は、同時に 2 台で起動せず使う PC 側だけ `bot-start` にするか、`[mac]` / `[win]` タグで呼び分けるよう案内すること)*
 
+また、特定の Discord カテゴリ内のチャンネルを常に特定のローカルフォルダで作業したい場合は、PC 共通設定 `~/.discord-agent-hub/workspaces.json`（再起動不要）へ紐付けを登録できることも案内してください：
+```bash
+uv run discord-cli workspace set --category "研究" --path "<このPC上の研究フォルダパス>"
+uv run discord-cli workspace list
+```
+Discord 上の各チャンネルで `!workspace` と送れば、現在の紐付け結果をすぐ確認できます。
+
 ---
 
 ## ステップ 6: 多 AI 知識交換サーバーでの運用ルール

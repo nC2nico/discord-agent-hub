@@ -16,6 +16,14 @@ from .client import (
     missing_token_message,
 )
 from .config import DOTENV_PATH, load_settings
+from .workspaces import (
+    LOCAL_WORKSPACES_PATH,
+    USER_WORKSPACES_PATH,
+    format_workspace_summary,
+    load_workspace_config,
+    remove_workspace_mapping,
+    upsert_workspace_mapping,
+)
 
 
 async def _gateway_smoke_test(token: str) -> tuple[bool, str]:
@@ -126,7 +134,51 @@ def verify_main(argv: list[str] | None = None) -> None:
     raise SystemExit(asyncio.run(_run_verify(strict=args.strict)))
 
 
+def _run_workspace_cli(args: argparse.Namespace) -> int:
+    settings = load_settings()
+    if args.ws_command == "list":
+        cfg = load_workspace_config(settings.workspace_map_path)
+        print(format_workspace_summary(cfg, machine_label=settings.machine_label))
+        return 0
+
+    target_path = LOCAL_WORKSPACES_PATH if args.local else USER_WORKSPACES_PATH
+    if args.default:
+        scope = "default"
+        key = "*"
+    elif args.category:
+        scope = "category"
+        key = args.category
+    else:
+        scope = "channel"
+        key = args.channel
+
+    if args.ws_command == "set":
+        saved = upsert_workspace_mapping(
+            target_path,
+            scope=scope,
+            key=key,
+            folder_path=args.path,
+            description=args.desc,
+        )
+        cfg = load_workspace_config(settings.workspace_map_path)
+        print(f"保存完了: {saved}")
+        print(format_workspace_summary(cfg, machine_label=settings.machine_label))
+        return 0
+
+    if args.ws_command == "remove":
+        removed = remove_workspace_mapping(target_path, scope=scope, key=key)
+        if removed:
+            print(f"削除完了: {scope}={key} ({target_path})")
+            return 0
+        print(f"対象ルールが見つかりませんでした: {scope}={key} ({target_path})")
+        return 1
+
+    return 1
+
+
 async def _run_cli(args: argparse.Namespace) -> int:
+    if args.command == "workspace":
+        return _run_workspace_cli(args)
     try:
         rest = DiscordRestClient()
         if args.command == "status":
@@ -263,6 +315,36 @@ def main(argv: list[str] | None = None) -> None:
     p_dl = sub.add_parser("download", help="Download message attachments locally")
     p_dl.add_argument("--channel", required=True, help="Channel ID")
     p_dl.add_argument("--message-id", required=True, help="Message ID")
+
+    p_ws = sub.add_parser(
+        "workspace", help="Manage per-PC category/channel project folder bindings"
+    )
+    ws_sub = p_ws.add_subparsers(dest="ws_command", required=True)
+    ws_sub.add_parser("list", help="Show active workspace mappings")
+
+    p_ws_set = ws_sub.add_parser("set", help="Add or update a workspace mapping")
+    grp_set = p_ws_set.add_mutually_exclusive_group(required=True)
+    grp_set.add_argument("--category", help="Discord category name or ID")
+    grp_set.add_argument("--channel", help="Discord channel name or ID")
+    grp_set.add_argument("--default", action="store_true", help="Set default fallback folder")
+    p_ws_set.add_argument("--path", required=True, help="Local project folder path")
+    p_ws_set.add_argument("--desc", default="", help="Optional description")
+    p_ws_set.add_argument(
+        "--local",
+        action="store_true",
+        help="Write to repo-local ./workspaces.json instead of ~/.discord-agent-hub/workspaces.json",
+    )
+
+    p_ws_rm = ws_sub.add_parser("remove", help="Remove a workspace mapping")
+    grp_rm = p_ws_rm.add_mutually_exclusive_group(required=True)
+    grp_rm.add_argument("--category", help="Discord category name or ID")
+    grp_rm.add_argument("--channel", help="Discord channel name or ID")
+    grp_rm.add_argument("--default", action="store_true", help="Remove default fallback folder")
+    p_ws_rm.add_argument(
+        "--local",
+        action="store_true",
+        help="Remove from repo-local ./workspaces.json instead of ~/.discord-agent-hub/workspaces.json",
+    )
 
     args = parser.parse_args(argv)
     raise SystemExit(asyncio.run(_run_cli(args)))

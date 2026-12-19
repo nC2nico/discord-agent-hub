@@ -1,0 +1,19 @@
+{
+  "categories": {
+    "研究": {
+      "path": "~/Desktop/Research",
+      "description": "機械学習研究プロジェクト一式（Windowsなら D:\\Research 等に書き換えてください）"
+    },
+    "個人開発": {
+      "path": "~/Projects/personal",
+      "description": "研究以外の個人プロジェクト用"
+    }
+  },
+  "channels": {
+    "web-app-example": {
+      "path": "~/Projects/personal/web-app",
+      "description": "特定チャンネルだけ別のサブフォルダに向ける例（カテゴリより優先されます）"
+    }
+  },
+  "default": null
+}

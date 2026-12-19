@@ -7,4 +7,5 @@ data/
 *.log
 *.pid
 .mcp.json
+workspaces.json
 .DS_Store

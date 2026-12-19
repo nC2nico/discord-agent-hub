@@ -16,6 +16,11 @@ from .client import (
     build_invite_url,
 )
 from .config import DOTENV_PATH, load_settings
+from .workspaces import (
+    format_workspace_summary,
+    load_workspace_config,
+    resolve_workspace,
+)
 
 # CRITICAL: Never write logs or print output to stdout in a stdio MCP server.
 logging.basicConfig(
@@ -96,6 +101,7 @@ async def discord_list_channels(guild_id: str = "") -> str:
         categories = data["categories"]
         channels = data["channels"]
         threads = data["active_threads"]
+        ws_cfg = load_workspace_config(client.settings.workspace_map_path)
 
         lines = [f"=== サーバー (Guild ID: {data['guild_id']}) チャンネル一覧 ==="]
         grouped: dict[str | None, list[dict]] = {}
@@ -106,14 +112,38 @@ async def discord_list_channels(guild_id: str = "") -> str:
             lines.append("\n[カテゴリなし]")
             for ch in grouped[None]:
                 topic = f" — {ch['topic']}" if ch["topic"] else ""
-                lines.append(f"  - #{ch['name']} [{ch['type_label']}] (ID: {ch['id']}){topic}")
+                ws_m = resolve_workspace(
+                    ws_cfg, channel_id=ch["id"], channel_name=ch["name"]
+                )
+                ws_note = f"  📁 -> {ws_m.rule.path}" if ws_m else ""
+                lines.append(
+                    f"  - #{ch['name']} [{ch['type_label']}] (ID: {ch['id']}){topic}{ws_note}"
+                )
 
         sorted_cats = sorted(categories.values(), key=lambda c: (c["position"], c["name"]))
         for cat in sorted_cats:
-            lines.append(f"\n[{cat['name']}] (Category ID: {cat['id']})")
+            cat_ws = resolve_workspace(
+                ws_cfg, category_id=cat["id"], category_name=cat["name"]
+            )
+            cat_ws_note = f"  📁 -> {cat_ws.rule.path}" if cat_ws else ""
+            lines.append(f"\n[{cat['name']}] (Category ID: {cat['id']}){cat_ws_note}")
             for ch in grouped.get(cat["id"], []):
                 topic = f" — {ch['topic']}" if ch["topic"] else ""
-                lines.append(f"  - #{ch['name']} [{ch['type_label']}] (ID: {ch['id']}){topic}")
+                ch_ws = resolve_workspace(
+                    ws_cfg,
+                    channel_id=ch["id"],
+                    channel_name=ch["name"],
+                    category_id=cat["id"],
+                    category_name=cat["name"],
+                )
+                ch_ws_note = (
+                    f"  📁 -> {ch_ws.rule.path}"
+                    if (ch_ws and ch_ws.matched_by.startswith("channel_"))
+                    else ""
+                )
+                lines.append(
+                    f"  - #{ch['name']} [{ch['type_label']}] (ID: {ch['id']}){topic}{ch_ws_note}"
+                )
 
         if threads:
             lines.append(f"\n[アクティブなスレッド ({len(threads)}件)]")
@@ -125,6 +155,18 @@ async def discord_list_channels(guild_id: str = "") -> str:
         return "\n".join(lines)
 
     return await _run_guarded(_impl)
+
+
+@mcp.tool()
+async def discord_list_workspaces() -> str:
+    """このPCで設定されているDiscordカテゴリ/チャンネルとローカルプロジェクトフォルダの紐付け一覧を表示する。"""
+    try:
+        settings = load_settings()
+        ws_cfg = load_workspace_config(settings.workspace_map_path)
+        return format_workspace_summary(ws_cfg, machine_label=settings.machine_label)
+    except Exception as exc:
+        logger.exception("Unexpected error in discord_list_workspaces")
+        return f"[予期しないエラー]\n{type(exc).__name__}: {exc}"
 
 
 @mcp.tool()

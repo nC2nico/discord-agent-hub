@@ -72,6 +72,23 @@ uv run verify-discord
 
 サーバー設計や 2 台運用のコツについては [docs/SERVER_DESIGN.md](docs/SERVER_DESIGN.md) を参照してください。
 
+## Discord カテゴリ／チャンネルとプロジェクトフォルダの紐付け（PC別）
+
+PC ごとに `~/.discord-agent-hub/workspaces.json`（Windows: `%USERPROFILE%\.discord-agent-hub\workspaces.json`）に定義すると、その PC 上の全 Bot（Antigravity / Codex / Claude 等）へ**再起動不要で即反映**されます。
+
+```bash
+# カテゴリ丸ごとをプロジェクトフォルダへ紐付け（フォーラム内のスレッドにも自動継承）
+uv run discord-cli workspace set --category "研究" --path "~/Desktop/Research"
+
+# 特定チャンネルだけ別フォルダへ向ける（カテゴリより優先）
+uv run discord-cli workspace set --channel "web-app" --path "~/Projects/web-app"
+
+# 現在のPCで有効な紐付け一覧を確認
+uv run discord-cli workspace list
+```
+
+Discord の各チャンネルで `!workspace` と送ると、そのチャンネルがどのフォルダに紐付いているかを即座に確認できます（ひな形は [workspaces.example.json](workspaces.example.json)）。
+
 ## License
 
 [MIT License](LICENSE)
